@@ -28,7 +28,8 @@ class ApprovalRequest(BaseModel):
 async def local_only(request: Request, call_next):
     host = request.headers.get("host", "").split(":")[0]
     if host not in {"127.0.0.1", "localhost"}:
-        return HTTPException(status_code=403, detail="Loopback access only")
+        from fastapi.responses import JSONResponse
+        return JSONResponse({"detail": "Loopback access only"}, status_code=403)
     if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.headers.get("origin") != EXPECTED_ORIGIN:
         from fastapi.responses import JSONResponse
         return JSONResponse({"detail": "Same-origin request required."}, status_code=403)
