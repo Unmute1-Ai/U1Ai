@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from .policy import Policy
 from .receipts import ReceiptLog
-from .executor import execute, ExecutionUnavailable
+from .executor import execute, ExecutionUnavailable, desktop_adapter_status
 
 BASE = Path(__file__).parent
 app = FastAPI(title="U1 Desktop Agent", version="0.1.0", docs_url=None, redoc_url=None)
@@ -49,7 +49,7 @@ def script():
 
 @app.get("/api/status")
 def status():
-    return {"paused": policy.paused, "execution_scope": ["open_url", "type_text", "press_key"], "approval_required": True, "model_connected": False}
+    return {"paused": policy.paused, "execution_scope": ["open_url", "type_text", "press_key"], "approval_required": True, "model_connected": False, "desktop": desktop_adapter_status()}
 
 @app.post("/api/pause")
 def pause():
@@ -85,6 +85,6 @@ def approve(request: ApprovalRequest):
         detail = execute(action)
         receipt = receipts.append(action, "executed", detail)
         return {"status": "executed", "detail": detail, "receipt_hash": receipt["hash"]}
-    except (ExecutionUnavailable, Exception) as exc:
+    except Exception as exc:
         receipt = receipts.append(action, "failed", str(exc))
         raise HTTPException(status_code=503, detail=f"Action failed; receipt {receipt['hash'][:12]} recorded. {exc}")
