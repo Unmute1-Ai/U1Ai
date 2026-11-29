@@ -6,7 +6,7 @@ if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
 }
 
 if (-not (Test-Path ".venv\Scripts\python.exe")) {
-    py -3.11 -m venv .venv
+    py -3 -m venv .venv
 }
 
 $python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
