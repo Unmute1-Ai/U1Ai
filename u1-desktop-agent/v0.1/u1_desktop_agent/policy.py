@@ -33,7 +33,7 @@ class Policy:
             value = action.get("text", "")
             if not isinstance(value, str) or not value or len(value) > 2000:
                 raise ValueError("Text must contain 1–2,000 characters.")
-            if "\\x00" in value:
+            if "\x00" in value:
                 raise ValueError("Null characters are not allowed.")
             return {"kind": kind, "text": value}
         if kind == "press_key":
