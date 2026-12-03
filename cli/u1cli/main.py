@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +76,15 @@ def load_config() -> dict[str, Any]:
 
 def save_config(cfg: dict[str, Any]) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(CONFIG_DIR, 0o700)
+    except OSError:
+        pass
     CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    try:
+        os.chmod(CONFIG_FILE, 0o600)
+    except OSError:
+        pass
 
 
 def workspace_root(cfg: dict[str, Any]) -> Path:
@@ -93,8 +102,33 @@ def safe_path(cfg: dict[str, Any], raw: str) -> Path:
 
 
 def is_dangerous(command: str) -> bool:
+    """Require approval by default; allow only narrow, non-mutating commands."""
     low = command.lower().strip()
-    return any(p in low for p in DANGEROUS_PATTERNS)
+    if not low or any(p in low for p in DANGEROUS_PATTERNS):
+        return True
+    # Shell composition can hide a second command behind an apparently safe first one.
+    if any(token in command for token in (";", "|", "&", ">", "<", "\\n", "\\r", "$(")):
+        return True
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return True
+    if not parts:
+        return True
+    executable, args = parts[0], parts[1:]
+    if executable in {"pwd", "ls", "find", "cat", "head", "tail", "sed", "grep", "rg", "wc", "file", "stat", "du", "tree", "which"}:
+        return False
+    if executable in {"pytest", "ruff", "mypy"}:
+        return False
+    if executable == "python" and len(args) >= 2 and args[0] == "-m" and args[1] in {"pytest", "unittest", "compileall"}:
+        return False
+    if executable == "python" and args in (["--version"], ["-V"]):
+        return False
+    if executable == "git" and args and args[0] in {"status", "diff", "log", "show"}:
+        return False
+    if executable == "npm" and len(args) >= 2 and args[0] == "run" and args[1] in {"test", "lint", "typecheck", "build"}:
+        return False
+    return True
 
 
 def run_shell(cfg: dict[str, Any], command: str) -> str:
