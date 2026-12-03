@@ -47,7 +47,7 @@ def run_responses_agent(
     task: str,
     chat_tools: list[dict[str, Any]],
     execute_tool: Callable[[str, dict[str, Any]], str],
-    previous_response_id: str | None = None,
+    conversation: list[dict[str, Any]] | None = None,
     max_tool_steps: int = 8,
     timeout: float = 120.0,
 ) -> tuple[str, str | None]:
@@ -72,8 +72,8 @@ def run_responses_agent(
         headers["Authorization"] = f"Bearer {api_key}"
 
     tools = _responses_tools(chat_tools)
-    request_input: Any = task
-    response_id = previous_response_id
+    transcript = conversation if conversation is not None else []
+    transcript.append({"role": "user", "content": task})
 
     try:
         with httpx.Client(timeout=timeout) as client:
@@ -81,18 +81,14 @@ def run_responses_agent(
                 payload: dict[str, Any] = {
                     "model": model,
                     "instructions": instructions,
-                    "input": request_input,
+                    "input": transcript,
                     "tools": tools,
                     "tool_choice": "auto",
                     "store": False,
                 }
-                if response_id:
-                    payload["previous_response_id"] = response_id
-
                 result = client.post(endpoint, headers=headers, json=payload)
                 result.raise_for_status()
                 data = result.json()
-                response_id = data.get("id", response_id)
                 if data.get("status") == "failed":
                     error = data.get("error") or {}
                     raise ResponsesAPIError(error.get("message", "The model response failed."))
@@ -125,9 +121,9 @@ def run_responses_agent(
                         "output": str(tool_result),
                     })
 
-                request_input = outputs
+                transcript.extend(outputs)
 
-        return "Stopped after the maximum tool-step budget. Review the workspace before continuing.", response_id
+        return "Stopped after the maximum tool-step budget. Review the workspace before continuing.", None
     except httpx.HTTPStatusError as exc:
         detail = exc.response.text[:4000]
         raise ResponsesAPIError(
