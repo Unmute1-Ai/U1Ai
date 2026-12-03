@@ -107,7 +107,7 @@ def is_dangerous(command: str) -> bool:
     if not low or any(p in low for p in DANGEROUS_PATTERNS):
         return True
     # Shell composition can hide a second command behind an apparently safe first one.
-    if any(token in command for token in (";", "|", "&", ">", "<", "\\n", "\\r", "$(")):
+    if any(token in command for token in (";", "|", "&", ">", "<", "$(")) or "\n" in command or "\r" in command:
         return True
     try:
         parts = shlex.split(command)
@@ -116,7 +116,9 @@ def is_dangerous(command: str) -> bool:
     if not parts:
         return True
     executable, args = parts[0], parts[1:]
-    if executable in {"pwd", "ls", "find", "cat", "head", "tail", "sed", "grep", "rg", "wc", "file", "stat", "du", "tree", "which"}:
+    if executable == "find":
+        return not any(arg in {"-exec", "-execdir", "-delete", "-ok", "-okdir"} for arg in args)
+    if executable in {"pwd", "ls", "cat", "head", "tail", "sed", "grep", "rg", "wc", "file", "stat", "du", "tree", "which"}:
         return False
     if executable in {"pytest", "ruff", "mypy"}:
         return False
