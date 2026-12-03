@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import unittest
 from unittest.mock import patch
 
@@ -49,7 +50,7 @@ class FakeClient:
         return False
 
     def post(self, url, headers, json):
-        self.calls.append({"url": url, "headers": headers, "json": json})
+        self.calls.append({"url": url, "headers": headers, "json": copy.deepcopy(json)})
         return next(self.responses)
 
 
