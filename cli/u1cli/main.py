@@ -233,10 +233,9 @@ def agent_turn(cfg: dict[str, Any], history: list[dict[str, Any]]) -> str:
                 task=str(task),
                 chat_tools=tool_schemas(),
                 execute_tool=lambda name, args: execute_tool(cfg, name, args),
-                previous_response_id=cfg.get("_previous_response_id"),
+                conversation=cfg.setdefault("_responses_history", []),
                 max_tool_steps=MAX_TOOL_STEPS,
             )
-            cfg["_previous_response_id"] = response_id
             return answer
         except ResponsesAPIError as exc:
             return f"OpenAI Responses API error: {exc}"
@@ -376,7 +375,7 @@ def main(ctx: typer.Context):
             continue
         if text == "/clear":
             history.clear()
-            cfg.pop("_previous_response_id", None)
+            cfg.pop("_responses_history", None)
             console.print("[green]conversation cleared[/green]")
             continue
         if text == "/status":
