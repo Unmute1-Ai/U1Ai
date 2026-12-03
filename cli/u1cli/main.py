@@ -14,6 +14,8 @@ from rich.panel import Panel
 from rich.prompt import Confirm
 from rich.table import Table
 
+from .responses import ResponsesAPIError, run_responses_agent
+
 app = typer.Typer(add_completion=False, no_args_is_help=False, help="U1AI terminal agent")
 console = Console()
 
@@ -22,9 +24,10 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 MAX_TOOL_STEPS = 8
 
 DEFAULTS = {
-    "base_url": os.environ.get("U1_BASE_URL", "http://127.0.0.1:11434/v1"),
-    "api_key": os.environ.get("U1_API_KEY", ""),
-    "model": os.environ.get("U1_MODEL", "qwen2.5-coder:7b"),
+    "provider": os.environ.get("U1_PROVIDER", "compatible"),
+    "base_url": os.environ.get("U1_BASE_URL", "https://api.openai.com/v1" if os.environ.get("U1_PROVIDER") == "openai" else "http://127.0.0.1:11434/v1"),
+    "api_key": os.environ.get("OPENAI_API_KEY", os.environ.get("U1_API_KEY", "")),
+    "model": os.environ.get("U1_MODEL", "gpt-4.1-mini" if os.environ.get("U1_PROVIDER") == "openai" else "qwen2.5-coder:7b"),
     "workspace": os.environ.get("U1_WORKSPACE", str(Path.cwd())),
     "confirm_destructive": True,
 }
@@ -57,10 +60,12 @@ def load_config() -> dict[str, Any]:
             cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
         except Exception:
             pass
+    if os.environ.get("U1_PROVIDER"):
+        cfg["provider"] = os.environ["U1_PROVIDER"]
     if os.environ.get("U1_BASE_URL"):
         cfg["base_url"] = os.environ["U1_BASE_URL"]
-    if os.environ.get("U1_API_KEY"):
-        cfg["api_key"] = os.environ["U1_API_KEY"]
+    if os.environ.get("OPENAI_API_KEY") or os.environ.get("U1_API_KEY"):
+        cfg["api_key"] = os.environ.get("OPENAI_API_KEY") or os.environ["U1_API_KEY"]
     if os.environ.get("U1_MODEL"):
         cfg["model"] = os.environ["U1_MODEL"]
     if os.environ.get("U1_WORKSPACE"):
@@ -217,6 +222,24 @@ def headers(cfg: dict[str, Any]) -> dict[str, str]:
 
 
 def agent_turn(cfg: dict[str, Any], history: list[dict[str, Any]]) -> str:
+    if cfg.get("provider") == "openai":
+        task = next((m.get("content", "") for m in reversed(history) if m.get("role") == "user"), "")
+        try:
+            answer, response_id = run_responses_agent(
+                base_url=cfg["base_url"],
+                api_key=cfg.get("api_key", ""),
+                model=cfg["model"],
+                instructions=SYSTEM_PROMPT,
+                task=str(task),
+                chat_tools=tool_schemas(),
+                execute_tool=lambda name, args: execute_tool(cfg, name, args),
+                previous_response_id=cfg.get("_previous_response_id"),
+                max_tool_steps=MAX_TOOL_STEPS,
+            )
+            cfg["_previous_response_id"] = response_id
+            return answer
+        except ResponsesAPIError as exc:
+            return f"OpenAI Responses API error: {exc}"
     for _ in range(MAX_TOOL_STEPS):
         payload = {
             "model": cfg["model"],
@@ -264,6 +287,7 @@ def banner(cfg: dict[str, Any]) -> None:
     table = Table.grid(padding=(0, 2))
     table.add_row("[bold cyan]U1AI TERMINAL[/bold cyan]", "[dim]authority before autonomy[/dim]")
     table.add_row("workspace", str(workspace_root(cfg)))
+    table.add_row("provider", str(cfg.get("provider", "compatible")))
     table.add_row("model", str(cfg["model"]))
     table.add_row("endpoint", str(cfg["base_url"]))
     console.print(Panel(table, border_style="cyan"))
@@ -274,10 +298,20 @@ def configure(
     base_url: str = typer.Option(None, help="OpenAI-compatible base URL, ending in /v1"),
     model: str = typer.Option(None, help="Model / agent ID"),
     workspace: str = typer.Option(None, help="Default workspace path"),
-    api_key: str = typer.Option(None, help="API key; prefer U1_API_KEY env var for shared machines"),
+    api_key: str = typer.Option(None, help="API key; prefer OPENAI_API_KEY or U1_API_KEY env vars"),
+    provider: str = typer.Option(None, help="Provider: openai or compatible"),
 ):
     """Persist U1 CLI settings."""
     cfg = load_config()
+    if provider is not None:
+        if provider not in {"openai", "compatible"}:
+            raise typer.BadParameter("provider must be openai or compatible")
+        cfg["provider"] = provider
+        if provider == "openai":
+            if base_url is None and cfg.get("base_url", "").startswith("http://127.0.0.1:11434"):
+                cfg["base_url"] = "https://api.openai.com/v1"
+            if model is None and cfg.get("model") == "qwen2.5-coder:7b":
+                cfg["model"] = "gpt-4.1-mini"
     if base_url is not None:
         cfg["base_url"] = base_url
     if model is not None:
@@ -342,6 +376,7 @@ def main(ctx: typer.Context):
             continue
         if text == "/clear":
             history.clear()
+            cfg.pop("_previous_response_id", None)
             console.print("[green]conversation cleared[/green]")
             continue
         if text == "/status":
