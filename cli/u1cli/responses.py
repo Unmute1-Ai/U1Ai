@@ -54,14 +54,13 @@ def run_responses_agent(
     """
     Run one agent turn using OpenAI's native Responses API.
 
-    Tool calls are executed locally by the caller. Tool output is returned to
-    the model as function_call_output items. The response ID is returned so an
-    interactive caller can continue the same conversation on the next turn.
+    Tool calls are executed locally by the caller. Conversation items are
+    retained in caller-owned memory; API-side response storage stays disabled.
     """
     if not model.strip():
         raise ValueError("An OpenAI model ID is required.")
     if not task.strip():
-        return "", previous_response_id
+        return "", None
 
     endpoint = base_url.rstrip("/")
     if not endpoint.endswith("/responses"):
@@ -93,14 +92,17 @@ def run_responses_agent(
                     error = data.get("error") or {}
                     raise ResponsesAPIError(error.get("message", "The model response failed."))
 
-                calls = [item for item in data.get("output", []) if item.get("type") == "function_call"]
+                response_items = data.get("output", [])
+                calls = [item for item in response_items if item.get("type") == "function_call"]
                 if not calls:
+                    transcript.extend(response_items)
                     answer = _response_text(data)
                     if not answer and data.get("status") == "incomplete":
                         details = data.get("incomplete_details") or {}
                         answer = f"Response incomplete: {details.get('reason', 'unknown reason')}."
                     return answer or "(no response text returned)", response_id
 
+                transcript.extend(response_items)
                 outputs = []
                 for call in calls:
                     name = call.get("name", "")
