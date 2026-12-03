@@ -9,31 +9,35 @@ cd cli
 python -m pip install -e .
 ```
 
-Then run:
+## Configure OpenAI
 
 ```bash
+export OPENAI_API_KEY=...
+u1 configure --provider openai --model gpt-4.1-mini --workspace ~/projects
 u1
 ```
 
-## Configure
+The OpenAI provider uses the native Responses API. The model ID is configurable; choose a model enabled for your API project.
 
-U1 CLI talks to any OpenAI-compatible `/v1` endpoint.
+## Configure an OpenAI-compatible endpoint
 
 ```bash
-u1 configure \
+u1 configure --provider compatible \
   --base-url http://127.0.0.1:11434/v1 \
   --model qwen2.5-coder:7b \
   --workspace ~/projects
 ```
 
-Or use environment variables:
+Environment variables are supported:
 
 ```bash
-export U1_BASE_URL=https://your-endpoint.example/v1
-export U1_API_KEY=...
-export U1_MODEL=your-model-id
+export U1_PROVIDER=openai
+export OPENAI_API_KEY=...
+export U1_MODEL=gpt-4.1-mini
 export U1_WORKSPACE=$PWD
 ```
+
+Use U1_BASE_URL to override the API base URL. U1_API_KEY remains supported for compatible providers. Prefer environment variables over storing credentials in config.
 
 ## Commands
 
@@ -50,7 +54,7 @@ Inside the interactive terminal:
 /help
 /status
 /clear
-/shell git status
+/shell <cmd>
 /workspace ~/projects/u1
 /model your-model-id
 /quit
@@ -58,7 +62,7 @@ Inside the interactive terminal:
 
 ## Tool boundary
 
-The first build exposes five tools to the model:
+The harness exposes five tools to the model:
 
 - `list_files`
 - `read_file`
@@ -66,4 +70,14 @@ The first build exposes five tools to the model:
 - `git_status`
 - `shell_exec`
 
-File access is confined to the configured workspace. Known destructive shell patterns require explicit approval before execution. This is the first CLI enforcement layer; future U1 Sentinel integration should replace the lightweight local classifier with signed action envelopes, nonce/expiry binding, distinct approval where required, and tamper-evident receipts.
+File access is confined to the configured workspace. Shell execution requires approval by default; only a narrow set of read-only inspection and test commands can run without approval. Config directories and config files are restricted to owner-only permissions where the operating system supports it.
+
+The OpenAI provider uses the native Responses API, function tools, and local conversation state with API response storage disabled. The compatible provider retains the existing Chat Completions protocol.
+
+This CLI does not yet integrate the signed U1 Sentinel authorization-envelope and receipt-ledger implementation. Its local approval prompt is a defensive CLI boundary, not a claim of complete U1Si-Q enforcement.
+
+Run the CLI tests from this directory:
+
+```bash
+python -m unittest discover -s tests -v
+```
