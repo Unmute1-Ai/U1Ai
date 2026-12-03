@@ -100,7 +100,7 @@ def run_responses_agent(
                     if not answer and data.get("status") == "incomplete":
                         details = data.get("incomplete_details") or {}
                         answer = f"Response incomplete: {details.get('reason', 'unknown reason')}."
-                    return answer or "(no response text returned)", response_id
+                    return answer or "(no response text returned)", None
 
                 transcript.extend(response_items)
                 outputs = []
