@@ -20,6 +20,11 @@ u1 = "u1cli.main:app"
 [tool.hatch.build.targets.wheel]
 packages = ["u1cli"]
 
+# OD-8 D8: the CLI expects u1_companion (the U1Si-Q gate substrate) importable
+# in its environment. The version is pinned by repo path: u1-companion/v0.1
+# (currently 0.1.0), installed editable in CI (u1-cli.yml) and per cli/README.md.
+# No setuptools/hatchling path dep here: pip reads dependency-groups without
+# hatchling's {root:uri} expansion, so a path string in this table is unresolvable.
 [dependency-groups]
 dev = ["pytest>=8,<9"]
 

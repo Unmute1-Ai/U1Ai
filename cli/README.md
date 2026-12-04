@@ -9,6 +9,29 @@ cd cli
 python -m pip install -e .
 ```
 
+### Two-package dev setup (U1Si-Q gate)
+
+The CLI's governance layer lives in a separate package, `u1-companion`
+(`../u1-companion/v0.1` relative to `cli/`). The pre-effect gate
+(`u1_companion.gate`) must be importable in the CLI environment — CI installs
+it before running the CLI test suite.
+
+```bash
+python -m pip install -e 'u1-companion/v0.1'   # U1Si-Q gate substrate (v0.1.0)
+python -m pip install -e cli/
+```
+
+Or, with a PEP 735-compatible installer:
+
+```bash
+python -m pip install --group dev -e .   # from cli/
+```
+
+(the dev group covers test tooling; the companion itself is installed by the
+explicit `pip install -e 'u1-companion/v0.1'` step above — a path pin inside
+dependency-groups is not resolvable by pip, since it reads those requirements
+without hatchling's `{root:uri}` expansion.)
+
 Then run:
 
 ```bash
