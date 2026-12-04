@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ from rich.table import Table
 from u1cli.registry import UnknownToolError
 from u1cli.session import Session
 from u1cli.tools import TOOL_REGISTRY
-from u1cli.workspace import console, run_shell, workspace_root
+from u1cli.workspace import console, workspace_root
 
 app = typer.Typer(add_completion=False, no_args_is_help=False, help="U1AI terminal agent")
 
@@ -50,8 +51,9 @@ def load_config() -> dict[str, Any]:
     if CONFIG_FILE.exists():
         try:
             cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError) as exc:
+            console.print(f"[red]Cannot read config file {CONFIG_FILE}: {exc}[/red]")
+            raise SystemExit(1) from None
     if os.environ.get("U1_BASE_URL"):
         cfg["base_url"] = os.environ["U1_BASE_URL"]
     if os.environ.get("U1_API_KEY"):
@@ -72,13 +74,43 @@ def tool_schemas() -> list[dict[str, Any]]:
     return TOOL_REGISTRY.schemas()
 
 
-def execute_tool(cfg: dict[str, Any], name: str, args: dict[str, Any]) -> str:
+DENIED_MESSAGE = "DENIED by user. Command was not executed."
+
+
+def describe_action(name: str, args: dict[str, Any]) -> str:
+    """Human-readable description of a pending tool action, for the approver."""
+    if name == "shell_exec":
+        return str(args.get("command", ""))
+    return f"{name} {json.dumps(args, ensure_ascii=False)}"
+
+
+def execute_tool(session: Session, name: str, args: dict[str, Any]) -> str:
+    """Single choke point for every tool effect: approval boundary + ledger.
+
+    Approved, denied, failed, or unknown — every attempt is recorded in the
+    session ledger. This is the seam the U1Si-Q gate will replace next order.
+    """
     try:
-        return TOOL_REGISTRY.execute(name, args, Session(cfg))
+        tool = TOOL_REGISTRY.lookup(name)
     except UnknownToolError:
+        session.record_execution(name, args, outcome=f"unknown tool: {name}", duration_ms=0.0)
         return f"ERROR: unknown tool: {name}"
+
+    if (
+        tool.is_dangerous(args)
+        and session.cfg.get("confirm_destructive", True)
+        and not session.approve(describe_action(name, args))
+    ):
+        session.record_execution(name, args, outcome="denied by user", duration_ms=0.0)
+        return DENIED_MESSAGE
+
+    start = time.monotonic()
+    try:
+        result = TOOL_REGISTRY.execute(name, args, session)
     except Exception as exc:
-        return f"ERROR: {exc}"
+        result = f"ERROR: {exc}"
+    session.record_execution(name, args, outcome=result, duration_ms=(time.monotonic() - start) * 1000)
+    return result
 
 
 def endpoint(cfg: dict[str, Any]) -> str:
@@ -92,7 +124,10 @@ def headers(cfg: dict[str, Any]) -> dict[str, str]:
     return h
 
 
-def agent_turn(cfg: dict[str, Any], history: list[dict[str, Any]]) -> str:
+def agent_turn(session: Session, transport: httpx.BaseTransport | None = None) -> str:
+    """Drive one agentic turn. transport is injectable so tests run offline."""
+    cfg = session.cfg
+    history = session.history
     for _ in range(MAX_TOOL_STEPS):
         payload = {
             "model": cfg["model"],
@@ -102,7 +137,7 @@ def agent_turn(cfg: dict[str, Any], history: list[dict[str, Any]]) -> str:
             "temperature": 0.2,
         }
         try:
-            with httpx.Client(timeout=120) as client:
+            with httpx.Client(timeout=120, transport=transport) as client:
                 r = client.post(endpoint(cfg), headers=headers(cfg), json=payload)
                 r.raise_for_status()
                 data = r.json()
@@ -124,12 +159,25 @@ def agent_turn(cfg: dict[str, Any], history: list[dict[str, Any]]) -> str:
         for call in tool_calls:
             fn = call.get("function", {})
             name = fn.get("name", "")
+            raw_args = fn.get("arguments") or "{}"
             try:
-                args = json.loads(fn.get("arguments") or "{}")
-            except json.JSONDecodeError:
-                args = {}
+                args = json.loads(raw_args)
+            except json.JSONDecodeError as exc:
+                # Structured error to the model instead of silently treating
+                # the call as argument-less; the attempt is still ledgered.
+                error = f"ERROR: invalid JSON arguments for tool '{name}': {exc}"
+                console.print(f"[cyan]tool[/cyan] {name} [dim]invalid arguments[/dim]")
+                session.record_execution(name, raw_args, outcome=error, duration_ms=0.0)
+                history.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.get("id"),
+                        "content": error,
+                    }
+                )
+                continue
             console.print(f"[cyan]tool[/cyan] {name} [dim]{json.dumps(args, ensure_ascii=False)[:240]}[/dim]")
-            result = execute_tool(cfg, name, args)
+            result = execute_tool(session, name, args)
             history.append(
                 {
                     "role": "tool",
@@ -191,8 +239,9 @@ def run(task: str = typer.Argument(..., help="One-shot natural-language task")):
     cfg = load_config()
     root = workspace_root(cfg)
     root.mkdir(parents=True, exist_ok=True)
-    history: list[dict[str, Any]] = [{"role": "user", "content": task}]
-    answer = agent_turn(cfg, history)
+    session = Session(cfg=cfg)
+    session.history.append({"role": "user", "content": task})
+    answer = agent_turn(session)
     console.print(Markdown(answer or "(no response)"))
 
 
@@ -206,7 +255,7 @@ def main(ctx: typer.Context):
     root.mkdir(parents=True, exist_ok=True)
     banner(cfg)
     console.print("[dim]Commands: /help /clear /status /shell <cmd> /workspace <path> /model <id> /quit[/dim]\n")
-    history: list[dict[str, Any]] = []
+    session = Session(cfg=cfg)
     while True:
         try:
             text = console.input("[bold cyan]u1 › [/bold cyan]").strip()
@@ -228,30 +277,30 @@ def main(ctx: typer.Context):
             )
             continue
         if text == "/clear":
-            history.clear()
+            session.history.clear()
             console.print("[green]conversation cleared[/green]")
             continue
         if text == "/status":
-            banner(cfg)
+            banner(session.cfg)
             continue
         if text.startswith("/shell "):
-            console.print(run_shell(cfg, text[7:].strip()))
+            console.print(execute_tool(session, "shell_exec", {"command": text[7:].strip()}))
             continue
         if text.startswith("/workspace "):
-            cfg["workspace"] = str(Path(text[11:].strip()).expanduser().resolve())
-            workspace_root(cfg).mkdir(parents=True, exist_ok=True)
-            save_config(cfg)
-            console.print(f"workspace → {cfg['workspace']}")
+            session.cfg["workspace"] = str(Path(text[11:].strip()).expanduser().resolve())
+            workspace_root(session.cfg).mkdir(parents=True, exist_ok=True)
+            save_config(session.cfg)
+            console.print(f"workspace → {session.cfg['workspace']}")
             continue
         if text.startswith("/model "):
-            cfg["model"] = text[7:].strip()
-            save_config(cfg)
-            console.print(f"model → {cfg['model']}")
+            session.cfg["model"] = text[7:].strip()
+            save_config(session.cfg)
+            console.print(f"model → {session.cfg['model']}")
             continue
 
-        history.append({"role": "user", "content": text})
-        answer = agent_turn(cfg, history)
-        history.append({"role": "assistant", "content": answer})
+        session.history.append({"role": "user", "content": text})
+        answer = agent_turn(session)
+        session.history.append({"role": "assistant", "content": answer})
         console.print(Markdown(answer or "(no response)"))
         console.print()
 

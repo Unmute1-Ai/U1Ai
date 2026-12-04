@@ -2,7 +2,8 @@
 
 Moved out of main.py so the registry/tools modules and the CLI surface can
 share one implementation without an import cycle. Behavior is unchanged from
-main @ 22015bc.
+main @ 22015bc, except that the approve/deny decision moved out of run_shell
+into an injectable Approver consulted at the execute_tool boundary.
 """
 
 from __future__ import annotations
@@ -53,11 +54,13 @@ def is_dangerous(command: str) -> bool:
     return any(p in low for p in DANGEROUS_PATTERNS)
 
 
+def tty_approver(action: str) -> bool:
+    """Default Approver: the pre-existing interactive TTY confirmation."""
+    console.print(Panel(action, title="[red]Destructive command requires approval[/red]"))
+    return Confirm.ask("Authorize this command?", default=False)
+
+
 def run_shell(cfg: dict[str, Any], command: str) -> str:
-    if is_dangerous(command) and cfg.get("confirm_destructive", True):
-        console.print(Panel(command, title="[red]Destructive command requires approval[/red]"))
-        if not Confirm.ask("Authorize this command?", default=False):
-            return "DENIED by user. Command was not executed."
     try:
         cp = subprocess.run(
             command,

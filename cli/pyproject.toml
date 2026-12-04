@@ -20,6 +20,9 @@ u1 = "u1cli.main:app"
 [tool.hatch.build.targets.wheel]
 packages = ["u1cli"]
 
+[dependency-groups]
+dev = ["pytest>=8,<9"]
+
 
 [tool.ruff]
 line-length = 120
@@ -27,11 +30,9 @@ line-length = 120
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "PIE", "S", "BLE", "PL"]
 ignore = [
-    # Pre-existing behavior preserved by the Phase 0 spec; the error-handling
-    # work order fixes the silent config swallow and narrows these excepts.
-    "BLE001",  # blind `except Exception` returned to the model as error strings
-    "S110",    # try-except-pass on config load
-    "SIM105",  # same config swallow; suppress() would dress it up without fixing it
+    # Broad excepts still return error strings to the model at the tool
+    # boundary (execute_tool, agent_turn) — preserved behavior by spec.
+    "BLE001",
     "S602",    # shell=True in run_shell is the tool's purpose
     "S607",    # partial-path shell exec, same
     "PLW1510", # subprocess.run without check= is intentional (exit codes returned)

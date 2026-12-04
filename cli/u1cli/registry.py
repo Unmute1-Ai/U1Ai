@@ -15,8 +15,9 @@ from typing import Any
 from u1cli.session import Session
 
 # Decides whether executing this tool with these args is potentially
-# destructive. Declared per tool; the U1Si-Q gate (next work order) replaces
-# the current in-handler approval with a registry-level check on this hook.
+# destructive. Declared per tool; the pre-effect approval boundary in
+# main.execute_tool consults this hook. The U1Si-Q gate (next work order)
+# replaces that boundary without touching tool declarations.
 DangerHook = Callable[[dict[str, Any]], bool]
 
 
