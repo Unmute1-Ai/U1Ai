@@ -2,20 +2,21 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import httpx
 import typer
-from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
-from rich.prompt import Confirm
 from rich.table import Table
 
+from u1cli.registry import UnknownToolError
+from u1cli.session import Session
+from u1cli.tools import TOOL_REGISTRY
+from u1cli.workspace import console, run_shell, workspace_root
+
 app = typer.Typer(add_completion=False, no_args_is_help=False, help="U1AI terminal agent")
-console = Console()
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "u1"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -43,12 +44,6 @@ Operating rules:
 - For multi-step work: inspect, plan briefly, execute, test, summarize.
 """
 
-DANGEROUS_PATTERNS = (
-    "rm -rf", "mkfs", "dd if=", "shutdown", "reboot", "poweroff",
-    "git reset --hard", "git clean -fd", "git push --force", "drop database",
-    "> /dev/", "chmod -r 777 /", "chown -r",
-)
-
 
 def load_config() -> dict[str, Any]:
     cfg = dict(DEFAULTS)
@@ -73,133 +68,14 @@ def save_config(cfg: dict[str, Any]) -> None:
     CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 
-def workspace_root(cfg: dict[str, Any]) -> Path:
-    return Path(cfg["workspace"]).expanduser().resolve()
-
-
-def safe_path(cfg: dict[str, Any], raw: str) -> Path:
-    root = workspace_root(cfg)
-    target = (root / raw).resolve() if not Path(raw).is_absolute() else Path(raw).resolve()
-    try:
-        target.relative_to(root)
-    except ValueError as exc:
-        raise ValueError(f"Path escapes workspace: {raw}") from exc
-    return target
-
-
-def is_dangerous(command: str) -> bool:
-    low = command.lower().strip()
-    return any(p in low for p in DANGEROUS_PATTERNS)
-
-
-def run_shell(cfg: dict[str, Any], command: str) -> str:
-    if is_dangerous(command) and cfg.get("confirm_destructive", True):
-        console.print(Panel(command, title="[red]Destructive command requires approval[/red]"))
-        if not Confirm.ask("Authorize this command?", default=False):
-            return "DENIED by user. Command was not executed."
-    try:
-        cp = subprocess.run(
-            command,
-            cwd=workspace_root(cfg),
-            shell=True,
-            text=True,
-            capture_output=True,
-            timeout=120,
-        )
-        out = (cp.stdout + cp.stderr).strip()
-        return f"exit={cp.returncode}\n{out[-12000:]}"
-    except subprocess.TimeoutExpired:
-        return "ERROR: command timed out after 120 seconds"
-
-
 def tool_schemas() -> list[dict[str, Any]]:
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": "shell_exec",
-                "description": "Run a shell command inside the configured workspace.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"command": {"type": "string"}},
-                    "required": ["command"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "description": "Read a UTF-8 text file inside the workspace.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "write_file",
-                "description": "Create or replace a UTF-8 text file inside the workspace.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string"},
-                        "content": {"type": "string"},
-                    },
-                    "required": ["path", "content"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "list_files",
-                "description": "List files in a workspace-relative directory.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string", "default": "."}},
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "git_status",
-                "description": "Show concise git status for the workspace.",
-                "parameters": {"type": "object", "properties": {}},
-            },
-        },
-    ]
+    return TOOL_REGISTRY.schemas()
 
 
 def execute_tool(cfg: dict[str, Any], name: str, args: dict[str, Any]) -> str:
     try:
-        if name == "shell_exec":
-            return run_shell(cfg, str(args["command"]))
-        if name == "read_file":
-            p = safe_path(cfg, str(args["path"]))
-            if not p.exists():
-                return f"ERROR: file not found: {args['path']}"
-            return p.read_text(encoding="utf-8", errors="replace")[-20000:]
-        if name == "write_file":
-            p = safe_path(cfg, str(args["path"]))
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(str(args["content"]), encoding="utf-8")
-            return f"WROTE {p.relative_to(workspace_root(cfg))} ({p.stat().st_size} bytes)"
-        if name == "list_files":
-            p = safe_path(cfg, str(args.get("path", ".")))
-            if not p.exists() or not p.is_dir():
-                return f"ERROR: not a directory: {args.get('path', '.')}"
-            rows = []
-            for child in sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))[:300]:
-                kind = "dir" if child.is_dir() else "file"
-                rows.append(f"{kind:4}  {child.name}")
-            return "\n".join(rows)
-        if name == "git_status":
-            return run_shell(cfg, "git status --short --branch")
+        return TOOL_REGISTRY.execute(name, args, Session(cfg))
+    except UnknownToolError:
         return f"ERROR: unknown tool: {name}"
     except Exception as exc:
         return f"ERROR: {exc}"
@@ -238,11 +114,13 @@ def agent_turn(cfg: dict[str, Any], history: list[dict[str, Any]]) -> str:
         if not tool_calls:
             return (msg.get("content") or "").strip()
 
-        history.append({
-            "role": "assistant",
-            "content": msg.get("content"),
-            "tool_calls": tool_calls,
-        })
+        history.append(
+            {
+                "role": "assistant",
+                "content": msg.get("content"),
+                "tool_calls": tool_calls,
+            }
+        )
         for call in tool_calls:
             fn = call.get("function", {})
             name = fn.get("name", "")
@@ -252,11 +130,13 @@ def agent_turn(cfg: dict[str, Any], history: list[dict[str, Any]]) -> str:
                 args = {}
             console.print(f"[cyan]tool[/cyan] {name} [dim]{json.dumps(args, ensure_ascii=False)[:240]}[/dim]")
             result = execute_tool(cfg, name, args)
-            history.append({
-                "role": "tool",
-                "tool_call_id": call.get("id"),
-                "content": result,
-            })
+            history.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.get("id"),
+                    "content": result,
+                }
+            )
     return "Stopped after the maximum tool-step budget. Review the current state before continuing."
 
 
@@ -338,7 +218,14 @@ def main(ctx: typer.Context):
         if text in {"/quit", "/exit", "exit", "quit"}:
             break
         if text == "/help":
-            console.print("/clear  reset conversation\n/status show config\n/shell <cmd> run local shell\n/workspace <path> change workspace\n/model <id> change model\n/quit exit")
+            console.print(
+                "/clear  reset conversation\n"
+                "/status show config\n"
+                "/shell <cmd> run local shell\n"
+                "/workspace <path> change workspace\n"
+                "/model <id> change model\n"
+                "/quit exit"
+            )
             continue
         if text == "/clear":
             history.clear()
