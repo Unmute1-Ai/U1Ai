@@ -25,6 +25,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install the CLI package, test runner, and linter
         run: |
+          # U1Si-Q gate substrate (OD-8 D8): u1_companion must be importable
+          # from the CLI environment so gate tests run in this matrix.
+          python -m pip install --no-cache-dir -e 'u1-companion/v0.1'
+          python -c "import u1_companion.gate; print('u1_companion import ok')"
           python -m pip install --no-cache-dir -e cli/
           python -m pip install --no-cache-dir 'pytest>=8,<9' 'ruff>=0.8,<1'
       - name: Lint (ruff check + format)
