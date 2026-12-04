@@ -15,6 +15,7 @@ from rich.table import Table
 from u1cli.registry import UnknownToolError
 from u1cli.session import Session
 from u1cli.tools import TOOL_REGISTRY
+from u1cli.wire import build_payload, parse_response, tool_result_message, wire_for
 from u1cli.workspace import console, workspace_root
 
 app = typer.Typer(add_completion=False, no_args_is_help=False, help="U1AI terminal agent")
@@ -128,63 +129,42 @@ def agent_turn(session: Session, transport: httpx.BaseTransport | None = None) -
     """Drive one agentic turn. transport is injectable so tests run offline."""
     cfg = session.cfg
     history = session.history
+    wire = wire_for(cfg)
+    url = cfg["base_url"].rstrip("/") + ("/api/chat" if wire == "ollama" else "/chat/completions")
     for _ in range(MAX_TOOL_STEPS):
-        payload = {
-            "model": cfg["model"],
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + history,
-            "tools": tool_schemas(),
-            "tool_choice": "auto",
-            "temperature": 0.2,
-        }
+        payload = build_payload(cfg, history, wire, SYSTEM_PROMPT)
         try:
             with httpx.Client(timeout=120, transport=transport) as client:
-                r = client.post(endpoint(cfg), headers=headers(cfg), json=payload)
+                r = client.post(url, headers=headers(cfg), json=payload)
                 r.raise_for_status()
                 data = r.json()
         except Exception as exc:
             return f"Connection error: {exc}\nCheck `u1 doctor` and your U1_BASE_URL / U1_MODEL settings."
 
-        msg = data["choices"][0]["message"]
-        tool_calls = msg.get("tool_calls") or []
+        content, tool_calls = parse_response(data, wire)
         if not tool_calls:
-            return (msg.get("content") or "").strip()
+            return (content or "").strip()
 
-        history.append(
-            {
-                "role": "assistant",
-                "content": msg.get("content"),
-                "tool_calls": tool_calls,
-            }
-        )
+        history.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
         for call in tool_calls:
             fn = call.get("function", {})
             name = fn.get("name", "")
             raw_args = fn.get("arguments") or "{}"
             try:
                 args = json.loads(raw_args)
-            except json.JSONDecodeError as exc:
+                if not isinstance(args, dict):
+                    raise ValueError("expected a JSON object")
+            except (json.JSONDecodeError, ValueError) as exc:
                 # Structured error to the model instead of silently treating
                 # the call as argument-less; the attempt is still ledgered.
                 error = f"ERROR: invalid JSON arguments for tool '{name}': {exc}"
                 console.print(f"[cyan]tool[/cyan] {name} [dim]invalid arguments[/dim]")
                 session.record_execution(name, raw_args, outcome=error, duration_ms=0.0)
-                history.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.get("id"),
-                        "content": error,
-                    }
-                )
+                history.append(tool_result_message(call.get("id", ""), error, wire))
                 continue
             console.print(f"[cyan]tool[/cyan] {name} [dim]{json.dumps(args, ensure_ascii=False)[:240]}[/dim]")
             result = execute_tool(session, name, args)
-            history.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call.get("id"),
-                    "content": result,
-                }
-            )
+            history.append(tool_result_message(call.get("id", ""), result, wire))
     return "Stopped after the maximum tool-step budget. Review the current state before continuing."
 
 
