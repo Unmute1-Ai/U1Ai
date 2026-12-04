@@ -1,0 +1,43 @@
+name: u1-cli
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        python-version: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install the CLI package, test runner, and linter
+        run: |
+          python -m pip install --no-cache-dir -e cli/
+          python -m pip install --no-cache-dir 'pytest>=8,<9' 'ruff>=0.8,<1'
+      - name: Lint (ruff check + format)
+        run: |
+          cd cli
+          python -m ruff check .
+          python -m ruff format --check .
+      - name: Run the CLI test suite
+        run: |
+          cd cli
+          python -m pytest -q
+      - name: Run the Sentinel v3.7 policy tests
+        run: |
+          # Not packaged: u1briefops is stdlib-only and lives in src/,
+          # so the tests run with PYTHONPATH=src (verified locally).
+          PYTHONPATH=src python -m pytest tests/ -q
