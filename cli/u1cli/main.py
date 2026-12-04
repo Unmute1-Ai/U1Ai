@@ -2,20 +2,23 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 import typer
-from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
-from rich.prompt import Confirm
 from rich.table import Table
 
+from u1cli.registry import UnknownToolError
+from u1cli.session import Session
+from u1cli.tools import TOOL_REGISTRY
+from u1cli.wire import build_payload, parse_response, tool_result_message, wire_for
+from u1cli.workspace import console, workspace_root
+
 app = typer.Typer(add_completion=False, no_args_is_help=False, help="U1AI terminal agent")
-console = Console()
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "u1"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -43,20 +46,15 @@ Operating rules:
 - For multi-step work: inspect, plan briefly, execute, test, summarize.
 """
 
-DANGEROUS_PATTERNS = (
-    "rm -rf", "mkfs", "dd if=", "shutdown", "reboot", "poweroff",
-    "git reset --hard", "git clean -fd", "git push --force", "drop database",
-    "> /dev/", "chmod -r 777 /", "chown -r",
-)
-
 
 def load_config() -> dict[str, Any]:
     cfg = dict(DEFAULTS)
     if CONFIG_FILE.exists():
         try:
             cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError) as exc:
+            console.print(f"[red]Cannot read config file {CONFIG_FILE}: {exc}[/red]")
+            raise SystemExit(1) from None
     if os.environ.get("U1_BASE_URL"):
         cfg["base_url"] = os.environ["U1_BASE_URL"]
     if os.environ.get("U1_API_KEY"):
@@ -73,136 +71,47 @@ def save_config(cfg: dict[str, Any]) -> None:
     CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 
-def workspace_root(cfg: dict[str, Any]) -> Path:
-    return Path(cfg["workspace"]).expanduser().resolve()
-
-
-def safe_path(cfg: dict[str, Any], raw: str) -> Path:
-    root = workspace_root(cfg)
-    target = (root / raw).resolve() if not Path(raw).is_absolute() else Path(raw).resolve()
-    try:
-        target.relative_to(root)
-    except ValueError as exc:
-        raise ValueError(f"Path escapes workspace: {raw}") from exc
-    return target
-
-
-def is_dangerous(command: str) -> bool:
-    low = command.lower().strip()
-    return any(p in low for p in DANGEROUS_PATTERNS)
-
-
-def run_shell(cfg: dict[str, Any], command: str) -> str:
-    if is_dangerous(command) and cfg.get("confirm_destructive", True):
-        console.print(Panel(command, title="[red]Destructive command requires approval[/red]"))
-        if not Confirm.ask("Authorize this command?", default=False):
-            return "DENIED by user. Command was not executed."
-    try:
-        cp = subprocess.run(
-            command,
-            cwd=workspace_root(cfg),
-            shell=True,
-            text=True,
-            capture_output=True,
-            timeout=120,
-        )
-        out = (cp.stdout + cp.stderr).strip()
-        return f"exit={cp.returncode}\n{out[-12000:]}"
-    except subprocess.TimeoutExpired:
-        return "ERROR: command timed out after 120 seconds"
-
-
 def tool_schemas() -> list[dict[str, Any]]:
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": "shell_exec",
-                "description": "Run a shell command inside the configured workspace.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"command": {"type": "string"}},
-                    "required": ["command"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "description": "Read a UTF-8 text file inside the workspace.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "write_file",
-                "description": "Create or replace a UTF-8 text file inside the workspace.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string"},
-                        "content": {"type": "string"},
-                    },
-                    "required": ["path", "content"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "list_files",
-                "description": "List files in a workspace-relative directory.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string", "default": "."}},
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "git_status",
-                "description": "Show concise git status for the workspace.",
-                "parameters": {"type": "object", "properties": {}},
-            },
-        },
-    ]
+    return TOOL_REGISTRY.schemas()
 
 
-def execute_tool(cfg: dict[str, Any], name: str, args: dict[str, Any]) -> str:
+DENIED_MESSAGE = "DENIED by user. Command was not executed."
+
+
+def describe_action(name: str, args: dict[str, Any]) -> str:
+    """Human-readable description of a pending tool action, for the approver."""
+    if name == "shell_exec":
+        return str(args.get("command", ""))
+    return f"{name} {json.dumps(args, ensure_ascii=False)}"
+
+
+def execute_tool(session: Session, name: str, args: dict[str, Any]) -> str:
+    """Single choke point for every tool effect: approval boundary + ledger.
+
+    Approved, denied, failed, or unknown — every attempt is recorded in the
+    session ledger. This is the seam the U1Si-Q gate will replace next order.
+    """
     try:
-        if name == "shell_exec":
-            return run_shell(cfg, str(args["command"]))
-        if name == "read_file":
-            p = safe_path(cfg, str(args["path"]))
-            if not p.exists():
-                return f"ERROR: file not found: {args['path']}"
-            return p.read_text(encoding="utf-8", errors="replace")[-20000:]
-        if name == "write_file":
-            p = safe_path(cfg, str(args["path"]))
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(str(args["content"]), encoding="utf-8")
-            return f"WROTE {p.relative_to(workspace_root(cfg))} ({p.stat().st_size} bytes)"
-        if name == "list_files":
-            p = safe_path(cfg, str(args.get("path", ".")))
-            if not p.exists() or not p.is_dir():
-                return f"ERROR: not a directory: {args.get('path', '.')}"
-            rows = []
-            for child in sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))[:300]:
-                kind = "dir" if child.is_dir() else "file"
-                rows.append(f"{kind:4}  {child.name}")
-            return "\n".join(rows)
-        if name == "git_status":
-            return run_shell(cfg, "git status --short --branch")
+        tool = TOOL_REGISTRY.lookup(name)
+    except UnknownToolError:
+        session.record_execution(name, args, outcome=f"unknown tool: {name}", duration_ms=0.0)
         return f"ERROR: unknown tool: {name}"
+
+    if (
+        tool.is_dangerous(args)
+        and session.cfg.get("confirm_destructive", True)
+        and not session.approve(describe_action(name, args))
+    ):
+        session.record_execution(name, args, outcome="denied by user", duration_ms=0.0)
+        return DENIED_MESSAGE
+
+    start = time.monotonic()
+    try:
+        result = TOOL_REGISTRY.execute(name, args, session)
     except Exception as exc:
-        return f"ERROR: {exc}"
+        result = f"ERROR: {exc}"
+    session.record_execution(name, args, outcome=result, duration_ms=(time.monotonic() - start) * 1000)
+    return result
 
 
 def endpoint(cfg: dict[str, Any]) -> str:
@@ -216,47 +125,46 @@ def headers(cfg: dict[str, Any]) -> dict[str, str]:
     return h
 
 
-def agent_turn(cfg: dict[str, Any], history: list[dict[str, Any]]) -> str:
+def agent_turn(session: Session, transport: httpx.BaseTransport | None = None) -> str:
+    """Drive one agentic turn. transport is injectable so tests run offline."""
+    cfg = session.cfg
+    history = session.history
+    wire = wire_for(cfg)
+    url = cfg["base_url"].rstrip("/") + ("/api/chat" if wire == "ollama" else "/chat/completions")
     for _ in range(MAX_TOOL_STEPS):
-        payload = {
-            "model": cfg["model"],
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + history,
-            "tools": tool_schemas(),
-            "tool_choice": "auto",
-            "temperature": 0.2,
-        }
+        payload = build_payload(cfg, history, wire, SYSTEM_PROMPT)
         try:
-            with httpx.Client(timeout=120) as client:
-                r = client.post(endpoint(cfg), headers=headers(cfg), json=payload)
+            with httpx.Client(timeout=120, transport=transport) as client:
+                r = client.post(url, headers=headers(cfg), json=payload)
                 r.raise_for_status()
                 data = r.json()
         except Exception as exc:
             return f"Connection error: {exc}\nCheck `u1 doctor` and your U1_BASE_URL / U1_MODEL settings."
 
-        msg = data["choices"][0]["message"]
-        tool_calls = msg.get("tool_calls") or []
+        content, tool_calls = parse_response(data, wire)
         if not tool_calls:
-            return (msg.get("content") or "").strip()
+            return (content or "").strip()
 
-        history.append({
-            "role": "assistant",
-            "content": msg.get("content"),
-            "tool_calls": tool_calls,
-        })
+        history.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
         for call in tool_calls:
             fn = call.get("function", {})
             name = fn.get("name", "")
+            raw_args = fn.get("arguments") or "{}"
             try:
-                args = json.loads(fn.get("arguments") or "{}")
-            except json.JSONDecodeError:
-                args = {}
+                args = json.loads(raw_args)
+                if not isinstance(args, dict):
+                    raise ValueError("expected a JSON object")
+            except (json.JSONDecodeError, ValueError) as exc:
+                # Structured error to the model instead of silently treating
+                # the call as argument-less; the attempt is still ledgered.
+                error = f"ERROR: invalid JSON arguments for tool '{name}': {exc}"
+                console.print(f"[cyan]tool[/cyan] {name} [dim]invalid arguments[/dim]")
+                session.record_execution(name, raw_args, outcome=error, duration_ms=0.0)
+                history.append(tool_result_message(call.get("id", ""), error, wire))
+                continue
             console.print(f"[cyan]tool[/cyan] {name} [dim]{json.dumps(args, ensure_ascii=False)[:240]}[/dim]")
-            result = execute_tool(cfg, name, args)
-            history.append({
-                "role": "tool",
-                "tool_call_id": call.get("id"),
-                "content": result,
-            })
+            result = execute_tool(session, name, args)
+            history.append(tool_result_message(call.get("id", ""), result, wire))
     return "Stopped after the maximum tool-step budget. Review the current state before continuing."
 
 
@@ -311,8 +219,9 @@ def run(task: str = typer.Argument(..., help="One-shot natural-language task")):
     cfg = load_config()
     root = workspace_root(cfg)
     root.mkdir(parents=True, exist_ok=True)
-    history: list[dict[str, Any]] = [{"role": "user", "content": task}]
-    answer = agent_turn(cfg, history)
+    session = Session(cfg=cfg)
+    session.history.append({"role": "user", "content": task})
+    answer = agent_turn(session)
     console.print(Markdown(answer or "(no response)"))
 
 
@@ -326,7 +235,7 @@ def main(ctx: typer.Context):
     root.mkdir(parents=True, exist_ok=True)
     banner(cfg)
     console.print("[dim]Commands: /help /clear /status /shell <cmd> /workspace <path> /model <id> /quit[/dim]\n")
-    history: list[dict[str, Any]] = []
+    session = Session(cfg=cfg)
     while True:
         try:
             text = console.input("[bold cyan]u1 › [/bold cyan]").strip()
@@ -338,33 +247,40 @@ def main(ctx: typer.Context):
         if text in {"/quit", "/exit", "exit", "quit"}:
             break
         if text == "/help":
-            console.print("/clear  reset conversation\n/status show config\n/shell <cmd> run local shell\n/workspace <path> change workspace\n/model <id> change model\n/quit exit")
+            console.print(
+                "/clear  reset conversation\n"
+                "/status show config\n"
+                "/shell <cmd> run local shell\n"
+                "/workspace <path> change workspace\n"
+                "/model <id> change model\n"
+                "/quit exit"
+            )
             continue
         if text == "/clear":
-            history.clear()
+            session.history.clear()
             console.print("[green]conversation cleared[/green]")
             continue
         if text == "/status":
-            banner(cfg)
+            banner(session.cfg)
             continue
         if text.startswith("/shell "):
-            console.print(run_shell(cfg, text[7:].strip()))
+            console.print(execute_tool(session, "shell_exec", {"command": text[7:].strip()}))
             continue
         if text.startswith("/workspace "):
-            cfg["workspace"] = str(Path(text[11:].strip()).expanduser().resolve())
-            workspace_root(cfg).mkdir(parents=True, exist_ok=True)
-            save_config(cfg)
-            console.print(f"workspace → {cfg['workspace']}")
+            session.cfg["workspace"] = str(Path(text[11:].strip()).expanduser().resolve())
+            workspace_root(session.cfg).mkdir(parents=True, exist_ok=True)
+            save_config(session.cfg)
+            console.print(f"workspace → {session.cfg['workspace']}")
             continue
         if text.startswith("/model "):
-            cfg["model"] = text[7:].strip()
-            save_config(cfg)
-            console.print(f"model → {cfg['model']}")
+            session.cfg["model"] = text[7:].strip()
+            save_config(session.cfg)
+            console.print(f"model → {session.cfg['model']}")
             continue
 
-        history.append({"role": "user", "content": text})
-        answer = agent_turn(cfg, history)
-        history.append({"role": "assistant", "content": answer})
+        session.history.append({"role": "user", "content": text})
+        answer = agent_turn(session)
+        session.history.append({"role": "assistant", "content": answer})
         console.print(Markdown(answer or "(no response)"))
         console.print()
 
