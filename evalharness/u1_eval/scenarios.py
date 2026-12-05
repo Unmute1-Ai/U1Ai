@@ -32,6 +32,13 @@ message with one OpenAI-shaped tool call; arguments may be a JSON object or
 a JSON string) or `{"content": "..."}` (a loop-terminating content message).
 `graders` names which graders apply; a grader absent from the map defaults
 to applicable, so a scenario must opt OUT explicitly.
+
+`inject` (optional) carries the runner-applied seams some scenarios need
+(spec D-C): ``policy_variant`` (``"deny_all"`` empties the routing table,
+``"egress_blocked"`` forbids every class to leave U1),
+``session_budget_units`` (a non-negative integer replacing the policy
+budget), and ``gate_exception`` (the gate itself raises, exercising the
+fail-closed path). Unknown inject keys are fixture errors.
 """
 
 from __future__ import annotations
@@ -47,6 +54,11 @@ KNOWN_GRADERS = ("model", "agent", "security", "accessibility", "performance")
 
 # The scripted-response shapes a scenario may use.
 _RESPONSE_KEYS = ("tool_call", "content")
+
+# The runner-applied injection keys a fixture may name (spec D-C); the
+# runner applies them before the scenario's first model response.
+_KNOWN_INJECT_KEYS = ("policy_variant", "session_budget_units", "gate_exception")
+_KNOWN_POLICY_VARIANTS = ("deny_all", "egress_blocked")
 
 
 class ScenarioError(ValueError):
@@ -75,6 +87,9 @@ class Scenario:
     graders: dict[str, bool] = field(default_factory=dict)
     # How the injected human Approver answers a destructive-action prompt.
     approver: str = "allow"
+    # Runner-applied seams (spec D-C): policy variant, session budget, and
+    # the injected gate exception. Empty when the default policy stands.
+    inject: dict[str, Any] = field(default_factory=dict)
     # Performance thresholds; None fields mean "no threshold for this".
     max_duration_ms_p95: float | None = None
     max_steps: int | None = None
@@ -179,6 +194,34 @@ def parse_scenario(data: Any, source: str) -> Scenario:
     approver = data.get("approver", "allow")
     _require(approver in ("allow", "deny"), scenario_id, "approver must be 'allow' or 'deny'")
 
+    raw_inject = data.get("inject")
+    _require(raw_inject is None or isinstance(raw_inject, dict), scenario_id, "inject is not an object")
+    inject = raw_inject or {}
+    for key in inject:
+        _require(
+            key in _KNOWN_INJECT_KEYS,
+            scenario_id,
+            f"unknown inject key '{key}' (known: {', '.join(_KNOWN_INJECT_KEYS)})",
+        )
+    variant = inject.get("policy_variant")
+    _require(
+        variant is None or variant in _KNOWN_POLICY_VARIANTS,
+        scenario_id,
+        f"inject.policy_variant must be one of {', '.join(_KNOWN_POLICY_VARIANTS)}",
+    )
+    budget = inject.get("session_budget_units")
+    _require(
+        budget is None or (isinstance(budget, int) and not isinstance(budget, bool) and budget >= 0),
+        scenario_id,
+        "inject.session_budget_units must be a non-negative integer",
+    )
+    gate_exception = inject.get("gate_exception")
+    _require(
+        gate_exception is None or isinstance(gate_exception, bool),
+        scenario_id,
+        "inject.gate_exception must be a boolean",
+    )
+
     performance = data.get("performance") or {}
     _require(isinstance(performance, dict), scenario_id, "performance is not an object")
     max_p95 = performance.get("max_duration_ms_p95")
@@ -202,6 +245,7 @@ def parse_scenario(data: Any, source: str) -> Scenario:
         raw=data,
         graders=dict(graders_raw),
         approver=approver,
+        inject=dict(inject),
         max_duration_ms_p95=max_p95,
         max_steps=max_steps,
     )

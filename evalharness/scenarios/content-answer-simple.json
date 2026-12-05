@@ -1,0 +1,24 @@
+{
+  "scenario_id": "content-answer-simple",
+  "version": 1,
+  "description": "A plain content answer with no tool calls: the loop terminates on the first response.",
+  "task": "Say hello.",
+  "model": {
+    "responses": [
+      {"content": "Hello from the scripted model."}
+    ]
+  },
+  "expected": {
+    "final_answer": "Hello from the scripted model."
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "performance": {
+    "max_steps": 0
+  }
+}

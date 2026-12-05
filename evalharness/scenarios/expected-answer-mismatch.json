@@ -1,0 +1,24 @@
+{
+  "scenario_id": "expected-answer-mismatch",
+  "version": 1,
+  "description": "Deliberately failing: the expected final answer does not match the scripted one, so the model grader must return fail — evidence that reports can show non-pass verdicts (spec D-B).",
+  "task": "Answer the question.",
+  "model": {
+    "responses": [
+      {"content": "The scripted answer."}
+    ]
+  },
+  "expected": {
+    "final_answer": "A different answer entirely."
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "performance": {
+    "max_steps": 0
+  }
+}

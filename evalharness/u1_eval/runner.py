@@ -23,7 +23,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from u1_companion.gate import CostLedger
+from u1_companion.policy import ClassRoute, RoutingPolicy
 from u1_companion.receipts import ReceiptWriter, verify_chain
+from u1cli.governance import TOOL_POLICY_VERSION, GateDecision, Governance, build_tool_policy
 from u1cli.main import agent_turn
 from u1cli.session import Session
 
@@ -150,6 +153,67 @@ def _approver_for(scenario: Scenario):
     return approve
 
 
+# Runner-applied fixture seams (spec D-C). Some scenarios exercise denials
+# the default tool policy cannot produce (an empty table, blocked egress, a
+# zero budget) or a gate-side failure; the seam is data on the fixture, and
+# an injected policy keeps its own version string so receipts never claim
+# the default policy's identity.
+_POLICY_VARIANT_VERSIONS = {
+    "deny_all": f"{TOOL_POLICY_VERSION}+eval-deny-all",
+    "egress_blocked": f"{TOOL_POLICY_VERSION}+eval-egress-blocked",
+}
+
+
+def _injected_policy(inject: dict[str, Any]) -> RoutingPolicy | None:
+    """The fixture's policy variant, or None when the default policy stands."""
+    default = build_tool_policy()
+    variant = inject.get("policy_variant")
+    if variant == "deny_all":
+        # An empty table: every class is unknown → unknown_content_class.
+        return RoutingPolicy(
+            version=_POLICY_VARIANT_VERSIONS["deny_all"],
+            session_budget_units=default.session_budget_units,
+        )
+    if variant == "egress_blocked":
+        # The default routes, none allowed to egress → egress_blocked_local_only.
+        return RoutingPolicy(
+            version=_POLICY_VARIANT_VERSIONS["egress_blocked"],
+            routes=tuple(
+                ClassRoute(
+                    content_class=route.content_class,
+                    external_allowed=False,
+                    floor_tier=route.floor_tier,
+                )
+                for route in default.routes
+            ),
+            session_budget_units=default.session_budget_units,
+        )
+    budget = inject.get("session_budget_units")
+    if budget is not None:
+        return RoutingPolicy(
+            version=f"{TOOL_POLICY_VERSION}+eval-budget-{budget}",
+            routes=default.routes,
+            session_budget_units=budget,
+        )
+    return None
+
+
+def _apply_injections(governance: Governance, inject: dict[str, Any]) -> None:
+    """Apply a fixture's injections before the scenario's first call."""
+    policy = _injected_policy(inject)
+    if policy is not None:
+        governance.policy = policy
+        # The cost ledger captured the policy at construction; a swapped
+        # policy must swap the ledger with it or budgets go stale.
+        governance.cost_ledger = CostLedger(policy)
+    if inject.get("gate_exception"):
+
+        def _raise(_envelope: object, **_kwargs: object) -> GateDecision:
+            raise RuntimeError("injected gate exception (eval scenario)")
+
+        governance.evaluate_call = _raise  # type: ignore[method-assign]
+
+
 def _link_receipt_hashes(session: Session) -> list[str | None]:
     """Capture each ledger row's receipt link without touching the row.
 
@@ -223,6 +287,7 @@ def execute_scenario(
     governance.receipt_writer = receipt_writer
     if clock is not None:
         governance.clock = clock
+    _apply_injections(governance, scenario.inject)
     receipt_links = _link_receipt_hashes(session)
 
     session.history.append({"role": "user", "content": scenario.task})
@@ -438,6 +503,12 @@ def _read_policy_identity(receipts_path: Path) -> tuple[str, str]:
     it; the manifest reports what the receipts say, so the manifest can
     never disagree with the chain. An empty receipts file (no gate
     evaluations ran) yields empty strings.
+
+    The manifest schema (D4) carries one policy identity, exact for a real
+    run where one policy governs every receipt. A fixture set that injects
+    policy variants (spec D-C) is heterogeneous by design: the manifest
+    names the first executed scenario's variant, and each receipt in the
+    chain names its own — trace rows link to it by receipt_hash.
     """
     try:
         with open(receipts_path, encoding="utf-8") as handle:

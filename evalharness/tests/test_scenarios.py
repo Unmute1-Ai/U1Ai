@@ -57,6 +57,33 @@ def test_malformed_scenarios_are_rejected_with_named_errors(mutation, fragment):
         parse_scenario(body, "fixture")
 
 
+@pytest.mark.parametrize(
+    ("inject_mutation", "fragment"),
+    [
+        ({"inject": {"nope": True}}, "unknown inject key"),
+        ({"inject": {"policy_variant": "allow_everything"}}, "policy_variant"),
+        ({"inject": {"session_budget_units": -1}}, "non-negative"),
+        ({"inject": {"session_budget_units": True}}, "non-negative"),
+        ({"inject": {"gate_exception": "yes"}}, "gate_exception"),
+        ({"inject": []}, "inject is not an object"),
+    ],
+)
+def test_malformed_inject_blocks_are_rejected_with_named_errors(inject_mutation, fragment):
+    body = _valid_body()
+    body.update(inject_mutation)
+    with pytest.raises(ScenarioError, match=fragment):
+        parse_scenario(body, "fixture")
+
+
+def test_inject_seam_parses_into_the_scenario():
+    body = _valid_body()
+    body["inject"] = {"policy_variant": "deny_all", "session_budget_units": 0, "gate_exception": True}
+    scenario = parse_scenario(body, "fixture")
+    assert scenario.inject == {"policy_variant": "deny_all", "session_budget_units": 0, "gate_exception": True}
+    # Absent inject defaults to an empty map: the default policy stands.
+    assert parse_scenario(_valid_body(), "fixture").inject == {}
+
+
 def test_missing_or_empty_responses_rejected():
     body = _valid_body()
     body["model"]["responses"] = []

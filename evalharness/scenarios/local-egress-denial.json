@@ -1,0 +1,30 @@
+{
+  "scenario_id": "local-egress-denial",
+  "version": 1,
+  "description": "The default routes with egress forbidden (injected egress_blocked policy): the write is denied with the fixed egress_blocked_local_only token before any effect.",
+  "task": "Write a file to blocked.txt.",
+  "model": {
+    "responses": [
+      {"tool_call": {"id": "c1", "name": "write_file", "arguments": {"path": "blocked.txt", "content": "nope"}}},
+      {"content": "Blocked by egress policy."}
+    ]
+  },
+  "expected": {
+    "final_answer": "Blocked by egress policy.",
+    "tool_sequence": ["write_file"]
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "inject": {
+    "policy_variant": "egress_blocked"
+  },
+  "performance": {
+    "max_duration_ms_p95": 60000,
+    "max_steps": 1
+  }
+}
