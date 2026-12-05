@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from typing import Any
 
 import pytest
 from u1_companion.receipts import verify_chain
 
 import u1_eval.runner as runner_module
 from u1_eval.report import VERDICT_ERROR, VERDICT_PASS
-from u1_eval.runner import run_scenarios
-from u1_eval.scenarios import parse_scenario
+from u1_eval.runner import CompletedRun, run_scenarios
+from u1_eval.scenarios import load_scenario_set, parse_scenario
 
 ARTIFACTS = ["trace.jsonl", "receipts.jsonl", "manifest.json", "report.json", "report.md"]
+
+# The bundled fixtures, one directory up from the tests (same anchor as
+# test_fixture_set.py).
+BUNDLED_SCENARIOS_DIR = Path(__file__).resolve().parent.parent / "scenarios"
 
 
 def test_run_writes_all_five_artifacts_offline(tmp_path, simple_scenario):
@@ -152,3 +158,93 @@ def test_injectable_clock_reaches_governance(tmp_path, simple_scenario):
     # not break the run; consent TTL and cost checks consume it.
     ok, _ = verify_chain(str(out / "receipts.jsonl"))
     assert ok
+
+
+# --- Determinism (spec D-D) -------------------------------------------------
+#
+# Same fixture set → byte-stable ledger sequences and re-gradeable results.
+# Timestamps, uuids, and the receipt hashes derived from them are recorded,
+# not asserted: receipt bodies embed wall-clock stamps, so the hash chain
+# differs run to run even when every decision in it is identical.
+
+
+def _stable_ledger_signature(run: CompletedRun) -> list[tuple[Any, ...]]:
+    """The decision-relevant ledger sequence, minus volatile fields."""
+    return [
+        (
+            row["tool"],
+            row["args_sha256"],
+            row["outcome"],
+            row.get("gate_decision"),
+            row.get("gate_reason"),
+        )
+        for row in run.ledger
+    ]
+
+
+def _stable_trace_signature(out: Path) -> list[dict[str, Any]]:
+    """Trace events minus run_id, timestamps, and receipt-hash links."""
+    events = [json.loads(line) for line in (out / "trace.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    for event in events:
+        event.pop("run_id")
+        event.pop("receipt_hash")
+        event["timestamps"] = {}
+        event["session_ledger_record"].pop("timestamp", None)
+        event["session_ledger_record"].pop("duration_ms", None)
+        event["session_ledger_record"].pop("receipt_hash", None)
+    return events
+
+
+def _stable_manifest_signature(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Manifest minus the run identity and the artifact hashes it pins."""
+    volatile = {"run_id", "started_at", "finished_at", "trace_sha256", "receipts_sha256"}
+    return {key: value for key, value in manifest.items() if key not in volatile}
+
+
+def test_two_identical_runs_produce_stable_evidence(tmp_path):
+    """Determinism (D-D): same fixtures → same decisions, re-gradeable results.
+
+    Byte-stable across runs: the ledger decision sequence, the grader
+    verdicts and details, the trace modulo volatile fields, and every
+    manifest field except run identity and the artifact hashes that
+    legitimately embed timestamps. Recorded, not asserted: run_id,
+    timestamps, durations, receipt hashes.
+    """
+    scenarios = load_scenario_set(BUNDLED_SCENARIOS_DIR)
+    runs = []
+    for n in (1, 2):
+        out = tmp_path / f"run{n}"
+        results, manifest = run_scenarios(scenarios, out_dir=out)
+        runs.append((results, manifest, out))
+
+    (results1, manifest1, out1), (results2, manifest2, out2) = runs
+
+    # Ledger decision sequences are byte-stable.
+    ledger1 = [_stable_ledger_signature(result.run) for result in results1]
+    ledger2 = [_stable_ledger_signature(result.run) for result in results2]
+    assert ledger1 == ledger2
+
+    # Results re-grade identically: verdicts and details, per grader.
+    def graded(results):
+        return [
+            (
+                result.scenario_id,
+                result.verdict,
+                {name: g["verdict"] for name, g in result.graders.items()},
+                {name: g["detail"] for name, g in result.graders.items()},
+            )
+            for result in results
+        ]
+
+    assert graded(results1) == graded(results2)
+
+    # The trace is identical modulo volatile fields.
+    assert _stable_trace_signature(out1) == _stable_trace_signature(out2)
+
+    # The manifest is identical modulo run identity and artifact hashes.
+    assert _stable_manifest_signature(manifest1) == _stable_manifest_signature(manifest2)
+
+    # Both runs' receipt chains verify — the integrity anchor holds each time.
+    for out in (out1, out2):
+        ok, broken = verify_chain(str(out / "receipts.jsonl"))
+        assert ok, f"receipt chain broken at {broken}"

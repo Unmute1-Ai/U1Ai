@@ -77,3 +77,44 @@ def test_manifest_written_last_and_stable(run_simple):
 
     write_manifest(out / "manifest-again.json", manifest)
     assert (out / "manifest-again.json").read_bytes() == (out / "manifest.json").read_bytes()
+
+
+def test_trace_manifest_report_cross_consistency(run_simple):
+    """The three run records tell one story (D-A/D4/D6).
+
+    Every trace row's scenario appears in the report; the manifest's
+    artifact hashes recompute over the exact trace and receipts bytes the
+    report claims to summarize; and the report embeds this manifest.
+    """
+    (_, manifest), out = run_simple
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    trace_lines = [line for line in (out / "trace.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    events = [json.loads(line) for line in trace_lines]
+
+    # The manifest's trace hash recomputes over the exact bytes on disk.
+    assert manifest["trace_sha256"] == hashlib.sha256((out / "trace.jsonl").read_bytes()).hexdigest()
+    assert manifest["receipts_sha256"] == hashlib.sha256((out / "receipts.jsonl").read_bytes()).hexdigest()
+
+    # Every trace event's scenario is a report row, and vice versa — the
+    # report's scenario set is exactly the trace's.
+    report_ids = {scenario["scenario_id"] for scenario in report["scenarios"]}
+    trace_ids = {event["scenario_id"] for event in events}
+    assert trace_ids == report_ids
+
+    # The report embeds this manifest, not a stale one.
+    assert report["manifest"] == manifest
+    assert report["run_verdict"] == manifest["grader_results_summary"]["run_verdict"]
+
+    # Every trace row links a receipt that resolves in the receipts file
+    # (or None, for a row with no gate decision), and the chain verifies.
+    receipt_hashes = {
+        json.loads(line)["receipt_hash"]
+        for line in (out / "receipts.jsonl").read_text(encoding="utf-8").splitlines()
+        if line
+    }
+    for event in events:
+        link = event["receipt_hash"]
+        if link is not None:
+            assert link in receipt_hashes
+    ok, broken = verify_chain(str(out / "receipts.jsonl"))
+    assert ok, f"receipt chain broken at {broken}"
