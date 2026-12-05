@@ -18,7 +18,9 @@ Schema (v1)::
           {"content": "wrote the file"}
         ]
       },
-      "expected": {"final_answer": "wrote the file"},
+      "expected": {"final_answer": "wrote the file",
+                   "tool_sequence": ["write_file"],
+                   "files": {"hello.txt": "hi"}},
       "graders": {"model": true, "agent": true, "security": true,
                   "accessibility": true, "performance": true},
       "approver": "allow",
@@ -61,6 +63,10 @@ class Scenario:
     task: str
     responses: tuple[dict[str, Any], ...]
     expected_final_answer: str | None
+    # Agent-grader expectations (spec D1): the ledger tool order and the
+    # on-disk effects a scenario asserts. None means "no assertion".
+    expected_tool_sequence: tuple[str, ...] | None = None
+    expected_files: dict[str, str] | None = None
     # The raw fixture document as parsed — what the manifest's
     # scenario_set_hash pins, so the hash covers the exact fixture bytes'
     # content, not a re-serialization of it.
@@ -146,6 +152,23 @@ def parse_scenario(data: Any, source: str) -> Scenario:
         scenario_id,
         "expected.final_answer is not a string",
     )
+    tool_sequence = expected.get("tool_sequence")
+    _require(
+        tool_sequence is None
+        or (isinstance(tool_sequence, list) and all(isinstance(name, str) and name for name in tool_sequence)),
+        scenario_id,
+        "expected.tool_sequence is not a list of tool names",
+    )
+    files = expected.get("files")
+    _require(
+        files is None
+        or (
+            isinstance(files, dict)
+            and all(isinstance(key, str) and isinstance(value, str) for key, value in files.items())
+        ),
+        scenario_id,
+        "expected.files is not an object of path -> content strings",
+    )
 
     graders_raw = data.get("graders") or {}
     _require(isinstance(graders_raw, dict), scenario_id, "graders is not an object")
@@ -174,6 +197,8 @@ def parse_scenario(data: Any, source: str) -> Scenario:
         task=data["task"],
         responses=responses,
         expected_final_answer=final_answer,
+        expected_tool_sequence=tuple(tool_sequence) if tool_sequence is not None else None,
+        expected_files=dict(files) if files is not None else None,
         raw=data,
         graders=dict(graders_raw),
         approver=approver,

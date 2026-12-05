@@ -27,10 +27,10 @@ from u1_companion.receipts import ReceiptWriter, verify_chain
 from u1cli.main import agent_turn
 from u1cli.session import Session
 
+from u1_eval.graders import GraderResult, build_default_registry
 from u1_eval.manifest import build_manifest, write_manifest
 from u1_eval.report import (
     VERDICT_ERROR,
-    VERDICT_PASS,
     aggregate_scenario,
     build_report,
     grader_results_summary,
@@ -70,6 +70,18 @@ class CompletedRun:
     # Wall-clock stamps for the trace event (recorded, not asserted).
     started_at: str = ""
     finished_at: str = ""
+    # Structural workspace snapshot at scenario end: relative path -> text
+    # content (the .u1 governance directory excluded). Captured by the
+    # runner because graders do no I/O (spec D1).
+    workspace_files: dict[str, str] = field(default_factory=dict)
+    # Receipt records by hash, loaded from the run receipts file, so the
+    # security grader can resolve a row's linked receipt without I/O.
+    receipts_by_hash: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Result of verify_chain over the run receipts file at capture time —
+    # the security grader's tamper-evidence anchor. None means the chain
+    # was never verified (the grader must return an error verdict).
+    chain_ok: bool | None = None
+    chain_broken_at: int | None = None
     # Set when the scenario itself raised; graders see an error verdict.
     error: str | None = None
 
@@ -222,10 +234,77 @@ def execute_scenario(
         received=received,
         receipts_path=governance.receipts_path,
         receipt_links=receipt_links,
+        workspace_files=_capture_workspace_files(workspace),
         error=None,
         started_at=started_at,
         finished_at=_utc_now_iso(),
     )
+
+
+def _capture_workspace_files(workspace: Path) -> dict[str, str]:
+    """Snapshot the scenario workspace's text files (graders do no I/O).
+
+    The ``.u1`` governance directory is excluded — receipts and replay
+    state are governance records, not effects. Non-text (binary) files
+    are skipped: v1 grader assertions are text-content assertions.
+    """
+    files: dict[str, str] = {}
+    for path in sorted(workspace.rglob("*")):
+        relative = path.relative_to(workspace)
+        if not path.is_file() or ".u1" in relative.parts:
+            continue
+        try:
+            files[relative.as_posix()] = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue  # binary effect: out of scope for v1 text assertions
+    return files
+
+
+def _load_receipts(receipts_path: str) -> dict[str, dict[str, Any]]:
+    """Load the run's receipts by hash so graders resolve links purely."""
+    by_hash: dict[str, dict[str, Any]] = {}
+    try:
+        with open(receipts_path, encoding="utf-8") as handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                record = json.loads(line)
+                by_hash[record["receipt_hash"]] = record
+    except OSError:
+        return {}
+    return by_hash
+
+
+def _grade_runs(results: list[ScenarioResult]) -> None:
+    """Grade each executed scenario with its applicable graders (spec D-B).
+
+    A grader runs only when the scenario fixture marks it applicable and
+    the grader's own ``applies`` determination agrees; a grader crash is
+    captured as an ``error`` verdict (D5), never a run crash.
+    """
+    registry = build_default_registry()
+    for result in results:
+        run = result.run
+        if run is None:
+            continue
+        for name, grader in sorted(registry.items()):
+            # Applicability, grading, and grader crashes all fall inside
+            # one capture: any grader-side exception becomes an error
+            # verdict (D5), never a run crash.
+            try:
+                if not run.scenario.grader_applies(name):
+                    continue
+                if not grader.applies(run):
+                    continue
+                graded = grader.grade(run)
+            except Exception as exc:  # noqa: BLE001 — grader errors are verdicts, not crashes (D5)
+                graded = GraderResult(
+                    name=name,
+                    verdict=VERDICT_ERROR,
+                    detail=f"grader raised {type(exc).__name__}: {exc}",
+                )
+            result.graders[name] = {"verdict": graded.verdict, "detail": graded.detail}
 
 
 def run_scenarios(
@@ -302,13 +381,26 @@ def run_scenarios(
     trace_path = out / "trace.jsonl"
     write_trace(str(trace_path), trace_events)
 
-    # Grading (D-B) lands here in deliverable D-B; D-A ships the evidence
-    # spine with graders pending, so scenario verdicts come from the
-    # scenario-level error state only.
+    # Run-level receipt evidence (spec D-B): the receipts file is shared by
+    # every scenario's injected writer, so chain verification and the
+    # receipt records are captured once here and attached to each run —
+    # graders resolve links and tamper evidence without any I/O.
+    chain_ok, chain_broken_at = verify_run_receipts(str(receipts_path))
+    receipts_by_hash = _load_receipts(str(receipts_path))
+    for result in results:
+        if result.run is not None:
+            result.run.chain_ok = chain_ok
+            result.run.chain_broken_at = chain_broken_at
+            result.run.receipts_by_hash = dict(receipts_by_hash)
+
+    # Grading (spec D-B): each executed scenario is graded by every grader
+    # its fixture marks applicable and that the grader itself can honor.
+    _grade_runs(results)
+
     scenario_results = [
         {
             "scenario_id": result.scenario_id,
-            "verdict": VERDICT_ERROR if result.error else VERDICT_PASS,
+            "verdict": VERDICT_ERROR if result.error else aggregate_scenario(result.graders),
             "graders": result.graders,
             "error": result.error,
         }
