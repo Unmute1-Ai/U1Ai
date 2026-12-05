@@ -70,7 +70,10 @@ class Session:
         # named, so harness scenarios write nothing they do not assert on.
         self.store = SessionStore(self.persist_dir) if self.persist_dir is not None else None
         self.history = HistoryList(self.history, sink=self.store.append_history if self.store else None)
-        if self.store is not None:
+        if self.store is not None and not self.store.has_state():
+            # Mirror programmatic state only into a fresh directory. A
+            # resume loads records the store already holds — re-appending
+            # them would duplicate the ledger file on every restart.
             for record in self.ledger:
                 self.store.append_ledger(record)
 

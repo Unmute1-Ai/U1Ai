@@ -235,3 +235,17 @@ def test_history_rendering_deterministic(tmp_path):
     store.append_history({"role": "user", "content": "hello"})
     second = (tmp_path / "history.jsonl").read_text()
     assert first == second
+
+
+def test_resume_does_not_duplicate_the_ledger_file(tmp_path, make_transport, tool_call_response, content_response):
+    """Persistence is a sink, never a transform: a resume adds no rows."""
+    cfg = _cfg(tmp_path)
+    session_dir = tmp_path / ".u1" / "session-dupcheck"
+    first = Session(cfg=cfg, persist_dir=session_dir)
+    transport = make_transport([tool_call_response("c1", "list_files", "{}"), content_response("done")])
+    first.history.append({"role": "user", "content": "turn one"})
+    assert agent_turn(first, transport=transport) == "done"
+    assert len((session_dir / "ledger.jsonl").read_text().splitlines()) == 1
+
+    load_session(cfg, first.governance.session_id)
+    assert len((session_dir / "ledger.jsonl").read_text().splitlines()) == 1
