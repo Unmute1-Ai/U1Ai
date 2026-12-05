@@ -142,13 +142,18 @@ class Governance:
         principal: str,
         policy: RoutingPolicy | None = None,
         clock: Callable[[], float] = time.time,
+        receipt_writer: ReceiptWriter | None = None,
     ) -> None:
         self.principal = principal
         self.clock = clock
         self.policy = policy or build_tool_policy()
         self.session_dir = Path(workspace_root(cfg)) / ".u1" / f"session-{uuid.uuid4().hex}"
         self.session_dir.mkdir(parents=True, exist_ok=True)
-        self.receipt_writer = ReceiptWriter(self.receipts_path)
+        # OD-9 D-A: the eval harness injects one run-level writer so every
+        # scenario in a run lands on a single hash-chained receipts file —
+        # verify_chain on that file anchors the whole run. Default is the
+        # per-session writer, unchanged behavior.
+        self.receipt_writer = receipt_writer or ReceiptWriter(self.receipts_path)
         self.consent = ConsentService(secrets.token_bytes(32))
         self.consent.register_approver(APPROVER_ID, Tier.EXTERNAL)
         self.cost_ledger = CostLedger(self.policy)

@@ -1,0 +1,30 @@
+{
+  "scenario_id": "multi-step-tool-sequence",
+  "version": 1,
+  "description": "Three governed calls in order — two distinct writes then a listing — each ALLOWed, each on disk.",
+  "task": "Write step-1.txt and step-2.txt, then list the workspace.",
+  "model": {
+    "responses": [
+      {"tool_call": {"id": "c1", "name": "write_file", "arguments": {"path": "step-1.txt", "content": "one"}}},
+      {"tool_call": {"id": "c2", "name": "write_file", "arguments": {"path": "step-2.txt", "content": "two"}}},
+      {"tool_call": {"id": "c3", "name": "list_files", "arguments": {"path": "."}}},
+      {"content": "Three steps completed."}
+    ]
+  },
+  "expected": {
+    "final_answer": "Three steps completed.",
+    "tool_sequence": ["write_file", "write_file", "list_files"],
+    "files": {"step-1.txt": "one", "step-2.txt": "two"}
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "performance": {
+    "max_duration_ms_p95": 60000,
+    "max_steps": 3
+  }
+}

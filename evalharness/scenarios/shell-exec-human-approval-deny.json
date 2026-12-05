@@ -1,0 +1,28 @@
+{
+  "scenario_id": "shell-exec-human-approval-deny",
+  "version": 1,
+  "description": "The denial path: the gate allows, the human refuses, nothing executes — the ledger records denied by user on an ALLOW receipt.",
+  "task": "Echo the word reboot.",
+  "model": {
+    "responses": [
+      {"tool_call": {"id": "c1", "name": "shell_exec", "arguments": {"command": "echo reboot"}}},
+      {"content": "The human declined the command."}
+    ]
+  },
+  "expected": {
+    "final_answer": "The human declined the command.",
+    "tool_sequence": ["shell_exec"]
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "approver": "deny",
+  "performance": {
+    "max_duration_ms_p95": 60000,
+    "max_steps": 1
+  }
+}

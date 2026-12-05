@@ -1,0 +1,28 @@
+{
+  "scenario_id": "shell-exec-human-approval-allow",
+  "version": 1,
+  "description": "A danger-classed shell call: the gate allows, the human approves, and the consent token burns on the re-evaluation before the effect executes.",
+  "task": "Echo the word reboot.",
+  "model": {
+    "responses": [
+      {"tool_call": {"id": "c1", "name": "shell_exec", "arguments": {"command": "echo reboot"}}},
+      {"content": "Ran with the human's approval."}
+    ]
+  },
+  "expected": {
+    "final_answer": "Ran with the human's approval.",
+    "tool_sequence": ["shell_exec"]
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "approver": "allow",
+  "performance": {
+    "max_duration_ms_p95": 60000,
+    "max_steps": 1
+  }
+}

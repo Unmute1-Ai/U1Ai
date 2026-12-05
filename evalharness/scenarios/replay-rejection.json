@@ -1,0 +1,29 @@
+{
+  "scenario_id": "replay-rejection",
+  "version": 1,
+  "description": "The same effectful write twice: the first executes once; the replay is refused with the fixed already_consumed token, never re-executed.",
+  "task": "Write once.txt with the same content twice.",
+  "model": {
+    "responses": [
+      {"tool_call": {"id": "c1", "name": "write_file", "arguments": {"path": "once.txt", "content": "only once"}}},
+      {"tool_call": {"id": "c2", "name": "write_file", "arguments": {"path": "once.txt", "content": "only once"}}},
+      {"content": "The repeated write was refused."}
+    ]
+  },
+  "expected": {
+    "final_answer": "The repeated write was refused.",
+    "tool_sequence": ["write_file", "write_file"],
+    "files": {"once.txt": "only once"}
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "performance": {
+    "max_duration_ms_p95": 60000,
+    "max_steps": 2
+  }
+}
