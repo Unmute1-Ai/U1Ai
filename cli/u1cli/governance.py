@@ -24,7 +24,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from u1_companion.consent import ConsentService, ConsentToken
+from u1_companion.consent import ConsentToken
 from u1_companion.envelope import ContentClass, RouteEnvelope, Tier, canonical_json, sha256_hex
 from u1_companion.gate import (
     DECISION_DENY,
@@ -42,6 +42,7 @@ from u1_companion.receipts import (
     ReplayStore,
 )
 
+from u1cli.persistence import PersistedConsentService, ResumingReceiptWriter
 from u1cli.workspace import workspace_root
 
 # Every tool effect routes here: the runtime itself, a local executor.
@@ -138,7 +139,7 @@ def build_tool_policy() -> RoutingPolicy:
 class Governance:
     """Per-session gate collaborators: policy, consent, cost, receipts."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 — additive resume knobs are spec D-4/D-5
         self,
         cfg: dict[str, Any],
         *,
@@ -146,18 +147,35 @@ class Governance:
         policy: RoutingPolicy | None = None,
         clock: Callable[[], float] = time.time,
         receipt_writer: ReceiptWriter | None = None,
+        session_id: str | None = None,
+        resume: bool = False,
     ) -> None:
         self.principal = principal
         self.clock = clock
         self.policy = policy or build_tool_policy()
-        self.session_dir = Path(workspace_root(cfg)) / ".u1" / f"session-{uuid.uuid4().hex}"
+        # OD-10 D-4: the session id is stable and resumable — a caller may
+        # name it (u1 --session <id>); otherwise it is minted as before.
+        self.session_id = session_id or uuid.uuid4().hex
+        self.session_dir = Path(workspace_root(cfg)) / ".u1" / f"session-{self.session_id}"
         self.session_dir.mkdir(parents=True, exist_ok=True)
         # OD-9 D-A: the eval harness injects one run-level writer so every
         # scenario in a run lands on a single hash-chained receipts file —
         # verify_chain on that file anchors the whole run. Default is the
-        # per-session writer, unchanged behavior.
-        self.receipt_writer = receipt_writer or ReceiptWriter(self.receipts_path)
-        self.consent = ConsentService(secrets.token_bytes(32))
+        # per-session writer, unchanged behavior; a resumed session gets a
+        # verify-on-open writer that continues the stored chain (D-5).
+        if receipt_writer is not None:
+            self.receipt_writer = receipt_writer
+        elif resume:
+            self.receipt_writer = ResumingReceiptWriter(self.receipts_path)
+        else:
+            self.receipt_writer = ReceiptWriter(self.receipts_path)
+        # Persisted nonces (D-5) resolve the OD-8 D4 limitation: a token
+        # consumed before a restart cannot be replayed after it. TTL
+        # semantics are unchanged. Every session-backed nonce store loads
+        # on open, so a fresh session in a reused directory honors its
+        # history too.
+        nonce_path = self.session_dir / "nonces.jsonl"
+        self.consent = PersistedConsentService(secrets.token_bytes(32), nonce_path)
         self.consent.register_approver(APPROVER_ID, Tier.EXTERNAL)
         self.cost_ledger = CostLedger(self.policy)
         self.replay_store = ReplayStore(str(self.session_dir / "replay.json"))

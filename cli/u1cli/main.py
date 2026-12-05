@@ -14,6 +14,7 @@ from rich.table import Table
 from u1_companion.gate import DECISION_ALLOW, DECISION_DENY
 
 from u1cli.governance import GOVERNANCE_ERROR_TOKEN, GateDecision, Governance
+from u1cli.persistence import DEFAULT_RETENTION_TURNS, SessionResumeError, SessionStore
 from u1cli.registry import UnknownToolError
 from u1cli.session import Session
 from u1cli.tools import TOOL_REGISTRY
@@ -250,8 +251,9 @@ def agent_turn(session: Session, transport: httpx.BaseTransport | None = None) -
     history = session.history
     wire = wire_for(cfg)
     url = cfg["base_url"].rstrip("/") + ("/api/chat" if wire == "ollama" else "/chat/completions")
+    keep_turns = int(cfg.get("retention_turns", DEFAULT_RETENTION_TURNS))
     for _ in range(MAX_TOOL_STEPS):
-        payload = build_payload(cfg, history, wire, SYSTEM_PROMPT)
+        payload = build_payload(cfg, history, wire, SYSTEM_PROMPT, keep_turns=keep_turns)
         try:
             with httpx.Client(timeout=120, transport=transport) as client:
                 r = client.post(url, headers=headers(cfg), json=payload)
@@ -285,6 +287,30 @@ def agent_turn(session: Session, transport: httpx.BaseTransport | None = None) -
             result = execute_tool(session, name, args)
             history.append(tool_result_message(call.get("id", ""), result, wire))
     return "Stopped after the maximum tool-step budget. Review the current state before continuing."
+
+
+def load_session(cfg: dict[str, Any], session_id: str) -> Session:
+    """Resume a persisted session by id, fail-closed (OD-10 D-B).
+
+    Rebuilds history and ledger from the session directory and verifies the
+    receipt chain on open; a missing, tampered, or unreadable chain refuses
+    the resume before any state is used. Resumed ledger rows carry
+    ``receipt_hash`` (D-6) so row→receipt linkage resolves across restarts.
+    """
+    session_dir = Path(workspace_root(cfg)) / ".u1" / f"session-{session_id}"
+    if not session_dir.is_dir():
+        raise SystemExit(f"session not found: {session_id} (under {session_dir.parent})")
+    store = SessionStore(session_dir)
+    session = Session(
+        cfg=cfg,
+        history=store.load_history(),
+        ledger=store.load_ledger(),
+        persist_dir=session_dir,
+        governance=Governance(cfg, principal=cfg.get("principal", "u1-local"), session_id=session_id, resume=True),
+    )
+    for row in session.ledger:
+        row.setdefault("receipt_hash", session.governance.last_receipt_hash)
+    return session
 
 
 def banner(cfg: dict[str, Any]) -> None:
@@ -344,17 +370,37 @@ def run(task: str = typer.Argument(..., help="One-shot natural-language task")):
     console.print(Markdown(answer or "(no response)"))
 
 
+def _repl_session(cfg: dict[str, Any], session_id: str | None) -> Session:
+    """The REPL's session: resumed from disk when an id is named, else new."""
+    if session_id is not None:
+        try:
+            session = load_session(cfg, session_id)
+        except SessionResumeError as exc:
+            console.print(f"[red]refusing to resume session {session_id}: {exc}[/red]")
+            raise SystemExit(1) from None
+        console.print(f"[green]resumed session[/green] {session_id}")
+        return session
+    session = Session(cfg=cfg)
+    console.print(f"[dim]session[/dim] {session.governance.session_id}")
+    return session
+
+
 @app.callback(invoke_without_command=True)
-def main(ctx: typer.Context):
+def main(
+    ctx: typer.Context,
+    session_id: str = typer.Option(None, "--session", help="Resume a persisted session by id"),
+):
     """Start the interactive U1 terminal when no subcommand is given."""
     if ctx.invoked_subcommand is not None:
         return
     cfg = load_config()
     root = workspace_root(cfg)
     root.mkdir(parents=True, exist_ok=True)
+    if session_id is None and os.environ.get("U1_SESSION"):
+        session_id = os.environ["U1_SESSION"]
+    session = _repl_session(cfg, session_id)
     banner(cfg)
     console.print("[dim]Commands: /help /clear /status /shell <cmd> /workspace <path> /model <id> /quit[/dim]\n")
-    session = Session(cfg=cfg)
     while True:
         try:
             text = console.input("[bold cyan]u1 › [/bold cyan]").strip()

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from u1cli.persistence import retained_history
 from u1cli.tools import TOOL_REGISTRY
 
 
@@ -19,9 +20,22 @@ def wire_for(cfg: dict[str, Any]) -> str:
     return "ollama" if cfg.get("api") == "ollama" else "openai"
 
 
-def build_payload(cfg: dict[str, Any], history: list[dict[str, Any]], wire: str, system_prompt: str) -> dict[str, Any]:
-    """Assemble the chat request body for the selected wire format."""
-    messages = [{"role": "system", "content": system_prompt}] + outgoing_messages(history, wire)
+def build_payload(
+    cfg: dict[str, Any],
+    history: list[dict[str, Any]],
+    wire: str,
+    system_prompt: str,
+    *,
+    keep_turns: int | None = None,
+) -> dict[str, Any]:
+    """Assemble the chat request body for the selected wire format.
+
+    ``keep_turns`` (OD-10 D-B retention) bounds the wire payload to the
+    last N user turns plus the system prompt; the stored history is never
+    truncated by a send. Default keeps everything — unchanged behavior.
+    """
+    sent = retained_history(history, keep_turns) if keep_turns is not None else history
+    messages = [{"role": "system", "content": system_prompt}] + outgoing_messages(sent, wire)
     if wire == "ollama":
         return {
             "model": cfg["model"],
