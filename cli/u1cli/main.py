@@ -11,7 +11,9 @@ import typer
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.table import Table
+from u1_companion.gate import DECISION_ALLOW, DECISION_DENY
 
+from u1cli.governance import GOVERNANCE_ERROR_TOKEN, GateDecision, Governance
 from u1cli.registry import UnknownToolError
 from u1cli.session import Session
 from u1cli.tools import TOOL_REGISTRY
@@ -85,11 +87,90 @@ def describe_action(name: str, args: dict[str, Any]) -> str:
     return f"{name} {json.dumps(args, ensure_ascii=False)}"
 
 
-def execute_tool(session: Session, name: str, args: dict[str, Any]) -> str:
-    """Single choke point for every tool effect: approval boundary + ledger.
+def _replay_denial(session: Session, name: str, args: dict[str, Any], token: str, start: float) -> str:
+    """Fixed-token replay denial to the model; the effect is not re-run."""
+    text = f"DENIED by policy: {token}"
+    session.record_execution(
+        name,
+        args,
+        outcome=text,
+        duration_ms=(time.monotonic() - start) * 1000,
+        gate_decision=DECISION_DENY,
+        gate_reason=token,
+        receipt_hash=session.governance.last_receipt_hash,
+    )
+    return text
 
-    Approved, denied, failed, or unknown — every attempt is recorded in the
-    session ledger. This is the seam the U1Si-Q gate will replace next order.
+
+def _run_effect(session: Session, name: str, args: dict[str, Any], gov: Governance, start: float) -> str:
+    """Execute one reserved effect, then confirm it and ledger the outcome.
+
+    The consume reservation precedes this call (spec D7); the confirm
+    follows the effect, and cost is realized only for effects that ran.
+    """
+    try:
+        result = TOOL_REGISTRY.execute(name, args, session)
+    except Exception as exc:  # noqa: BLE001 — tool failures are results, not crashes (pyproject rationale)
+        # An exception means the effect's outcome is unknown (it may have
+        # half-run): the reservation stays pending, so a retry of the same
+        # effect is refused rather than silently re-executed.
+        result = f"ERROR: {exc}"
+    else:
+        gov.record_effect()
+        if gov.is_effectful(name):
+            gov.confirm_effect(name, args)
+    session.record_execution(name, args, outcome=result, duration_ms=(time.monotonic() - start) * 1000)
+    return result
+
+
+def _policy_denial(session: Session, name: str, args: dict[str, Any], decision: GateDecision, start: float) -> str:
+    """Fixed-token denial to the model; the full decision lives in the
+    ledger row and the receipt chain, never in model-facing text."""
+    text = f"DENIED by policy: {decision.reason}"
+    session.record_execution(
+        name,
+        args,
+        outcome=text,
+        duration_ms=(time.monotonic() - start) * 1000,
+        gate_decision=DECISION_DENY,
+        gate_reason=decision.reason,
+        receipt_hash=session.governance.last_receipt_hash,
+    )
+    return text
+
+
+def _governance_error(session: Session, name: str, args: dict[str, Any], start: float, exc: Exception) -> str:
+    """Fail closed (spec D2): a gate-side failure is a ledgered
+    governance_error denial, never an "ERROR:" string a model could retry
+    through. The operator sees the exception; the model sees the token."""
+    console.print(f"[red]gate failure on {name}: {exc!r}[/red]")
+    try:
+        receipt_hash = session.governance.write_governance_error_receipt()
+    except OSError as receipt_exc:
+        console.print(f"[red]governance receipt could not be written: {receipt_exc!r}[/red]")
+        receipt_hash = None
+    text = f"DENIED by policy: {GOVERNANCE_ERROR_TOKEN}"
+    session.record_execution(
+        name,
+        args,
+        outcome=text,
+        duration_ms=(time.monotonic() - start) * 1000,
+        gate_decision=DECISION_DENY,
+        gate_reason=GOVERNANCE_ERROR_TOKEN,
+        receipt_hash=receipt_hash,
+    )
+    return text
+
+
+def execute_tool(session: Session, name: str, args: dict[str, Any]) -> str:
+    """Single choke point for every tool effect: U1Si-Q gate + approval + ledger.
+
+    Models interpret; U1Si-Q governs. The pre-effect gate evaluates every
+    call before the human is consulted and before anything executes; a
+    deterministic denial cannot be lifted by any model output, and human
+    approval enters only through the consent service as a token bound to
+    the exact executed bytes. Approved, denied, failed, or unknown — every
+    attempt is recorded in the session ledger.
     """
     try:
         tool = TOOL_REGISTRY.lookup(name)
@@ -97,21 +178,55 @@ def execute_tool(session: Session, name: str, args: dict[str, Any]) -> str:
         session.record_execution(name, args, outcome=f"unknown tool: {name}", duration_ms=0.0)
         return f"ERROR: unknown tool: {name}"
 
-    if (
-        tool.is_dangerous(args)
-        and session.cfg.get("confirm_destructive", True)
-        and not session.approve(describe_action(name, args))
-    ):
-        session.record_execution(name, args, outcome="denied by user", duration_ms=0.0)
-        return DENIED_MESSAGE
-
     start = time.monotonic()
+    gov = session.governance
+    # The envelope is built once and reused for the consent re-evaluation,
+    # so the token binds the exact bytes that execute. Deterministic gate
+    # checks run before the human is bothered (gate ordering doctrine).
     try:
-        result = TOOL_REGISTRY.execute(name, args, session)
+        envelope = gov.build_envelope(name, args)
+        decision = gov.evaluate_call(envelope)
     except Exception as exc:
-        result = f"ERROR: {exc}"
-    session.record_execution(name, args, outcome=result, duration_ms=(time.monotonic() - start) * 1000)
-    return result
+        return _governance_error(session, name, args, start, exc)
+
+    if not decision.allowed:
+        return _policy_denial(session, name, args, decision, start)
+
+    # Approval boundary: is_dangerous is a prompt-eligibility heuristic
+    # only — the gate and policy above are the authority.
+    if tool.is_dangerous(args) and session.cfg.get("confirm_destructive", True):
+        if not session.approve(describe_action(name, args)):
+            # Human said no: no token issued, no nonce burned. The
+            # pre-approval ALLOW receipt stands as evidence the gate ran.
+            session.record_execution(
+                name,
+                args,
+                outcome="denied by user",
+                duration_ms=(time.monotonic() - start) * 1000,
+                gate_decision=DECISION_ALLOW,
+                gate_reason=None,
+                receipt_hash=gov.last_receipt_hash,
+            )
+            return DENIED_MESSAGE
+        try:
+            token = gov.issue_consent(decision.envelope_hash)
+            decision = gov.evaluate_call(envelope, consent_token=token)
+        except Exception as exc:
+            return _governance_error(session, name, args, start, exc)
+        if not decision.allowed:
+            return _policy_denial(session, name, args, decision, start)
+
+    # At-most-once: the effect's single execution is reserved before it
+    # runs and confirmed after (spec D7). Read-only tools skip this I/O.
+    if gov.is_effectful(name):
+        try:
+            denied_token = gov.consume_effect(name, args)
+        except Exception as exc:
+            return _governance_error(session, name, args, start, exc)
+        if denied_token is not None:
+            return _replay_denial(session, name, args, denied_token, start)
+
+    return _run_effect(session, name, args, gov, start)
 
 
 def endpoint(cfg: dict[str, Any]) -> str:

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
+from u1cli.governance import Governance
 from u1cli.workspace import tty_approver
 
 
@@ -44,12 +45,36 @@ class Session:
     history: list[dict[str, Any]] = field(default_factory=list)
     ledger: list[dict[str, Any]] = field(default_factory=list)
     approver: Approver = tty_approver
+    principal: str = "u1-local"
+    governance: Governance | None = None  # built in __post_init__ when not injected
+
+    def __post_init__(self) -> None:
+        # The gate is mandatory: every session carries governance state
+        # unless a caller injected its own (tests inject clocks and dirs).
+        if self.governance is None:
+            self.governance = Governance(self.cfg, principal=self.principal)
 
     def approve(self, action: str) -> bool:
         return self.approver(action)
 
-    def record_execution(self, tool: str, args: Any, outcome: str, duration_ms: float) -> dict[str, Any]:
-        """Append one execution record to the ledger and return it."""
+    def record_execution(  # noqa: PLR0913 — additive gate fields are spec D6
+        self,
+        tool: str,
+        args: Any,
+        outcome: str,
+        duration_ms: float,
+        *,
+        gate_decision: str | None = None,
+        gate_reason: str | None = None,
+        receipt_hash: str | None = None,
+    ) -> dict[str, Any]:
+        """Append one execution record to the ledger and return it.
+
+        The five Phase 0 fields are unchanged. The gate fields (OD-8 D6)
+        are added only when the caller supplies them: success rows keep
+        the Phase 0 shape, and rows recording a gate decision name it and
+        link the receipt that carries the full evidence.
+        """
         record = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "tool": tool,
@@ -57,6 +82,10 @@ class Session:
             "outcome": outcome,
             "duration_ms": round(duration_ms, 3),
         }
+        if gate_decision is not None:
+            record["gate_decision"] = gate_decision
+            record["gate_reason"] = gate_reason
+            record["receipt_hash"] = receipt_hash
         self.ledger.append(record)
         return record
 
