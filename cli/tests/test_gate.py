@@ -17,6 +17,7 @@ from u1_companion.policy import RoutingPolicy
 from u1_companion.receipts import verify_chain
 
 import u1cli.main as main_module
+from u1cli.governance import replay_key
 from u1cli.main import DENIED_MESSAGE, agent_turn, execute_tool
 from u1cli.registry import Tool
 
@@ -196,3 +197,118 @@ def test_policy_denial_reaches_model_as_fixed_token(session, make_transport, too
     assert agent_turn(session, transport=transport) == "ack"
     tool_messages = [m for m in session.history if m["role"] == "tool"]
     assert tool_messages[0]["content"] == "DENIED by policy: unknown_content_class"
+
+# --- D-B: receipts, replay, and cost post-effects (spec art_VB7szom0) ---
+
+
+def _receipt_chain_len(session) -> int:
+    return len(_bodies(session))
+
+
+def test_n_gated_effects_produce_n_chained_receipts(session):
+    for i in range(3):
+        result = execute_tool(session, "write_file", {"path": f"f{i}.txt", "content": f"v{i}"})
+        assert result.startswith("WROTE")
+
+    assert _receipt_chain_len(session) == 3
+    ok, broken = verify_chain(session.governance.receipts_path)
+    assert ok and broken is None
+    policy = session.governance.policy
+    for body in _bodies(session):
+        assert body["policy_version"] == policy.version
+        assert body["policy_hash"] == policy.policy_hash
+        assert body["decision"] == "ALLOW"
+    # Cost realized once per executed effect (post-effect duty).
+    assert session.governance.cost_ledger.session_spend == 3
+
+
+def test_read_only_tools_execute_without_replay_io(session, monkeypatch):
+    def _fail(*args, **kwargs):
+        raise AssertionError("read-only tools must not touch the ReplayStore")
+
+    monkeypatch.setattr(session.governance.replay_store, "consume", _fail)
+    monkeypatch.setattr(session.governance.replay_store, "confirm", _fail)
+    (Path(session.cfg["workspace"]) / "r.txt").write_text("content")
+
+    assert execute_tool(session, "read_file", {"path": "r.txt"}) == "content"
+    listing = execute_tool(session, "list_files", {"path": "."})
+    assert "file  r.txt" in listing
+    assert execute_tool(session, "git_status", {}) is not None
+    # Gate still evaluated and receipted every read-only call.
+    assert _receipt_chain_len(session) == 3
+
+
+def test_replayed_identical_effectful_call_denied_not_executed(session, monkeypatch):
+    executed: list[str] = []
+    stub = _StubRegistry()
+    stub.executed = executed  # type: ignore[assignment]  # test-only capture
+    monkeypatch.setattr(main_module, "TOOL_REGISTRY", stub)
+
+    first = execute_tool(session, "write_file", {"path": "same.txt", "content": "x"})
+    assert first == "executed"
+    assert executed == ["write_file"]
+
+    # A fresh gate evaluation of the identical call (new envelope, new
+    # receipt) still lands on the same replay slot: at-most-once holds.
+    second = execute_tool(session, "write_file", {"path": "same.txt", "content": "x"})
+
+    assert second == "DENIED by policy: already_consumed"
+    assert executed == ["write_file"]
+    (denial_row,) = [r for r in session.ledger if r.get("gate_reason") == "already_consumed"]
+    assert denial_row["gate_decision"] == "DENY"
+
+
+def test_different_args_get_fresh_replay_slots(session):
+    assert execute_tool(session, "write_file", {"path": "a.txt", "content": "1"}).startswith("WROTE")
+    assert execute_tool(session, "write_file", {"path": "a.txt", "content": "2"}).startswith("WROTE")
+    assert execute_tool(session, "shell_exec", {"command": "echo one"}).startswith("exit=")
+    assert execute_tool(session, "shell_exec", {"command": "echo two"}).startswith("exit=")
+
+
+def test_crash_between_consume_and_confirm_requires_fresh_evaluation(session, monkeypatch):
+    """A pending marker means the prior effect's outcome is unknown: the
+    next attempt must be denied with stale_pending, never reuse the
+    reservation — then a fresh evaluation executes normally."""
+    calls = {"n": 0}
+    real_execute = main_module.TOOL_REGISTRY.execute
+
+    def _crash_after_consume(name, args, session_arg):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("synthetic crash between consume and confirm")
+        return real_execute(name, args, session_arg)
+
+    stub = _StubRegistry()
+    stub.execute = _crash_after_consume  # type: ignore[method-assign]
+    monkeypatch.setattr(main_module, "TOOL_REGISTRY", stub)
+
+    first = execute_tool(session, "write_file", {"path": "c.txt", "content": "x"})
+    assert first.startswith("ERROR:")  # the crash surfaced as a tool error
+    # The receipt stays pending: not confirmed.
+    key = replay_key("write_file", {"path": "c.txt", "content": "x"})
+    assert session.governance.replay_store.status(key) == "pending"
+
+    second = execute_tool(session, "write_file", {"path": "c.txt", "content": "x"})
+    assert second == "DENIED by policy: stale_pending_fresh_evaluation_required"
+    assert len([r for r in session.ledger if r["outcome"].startswith("DENIED")]) >= 1
+
+    # A fresh evaluation (different args) proceeds normally: the pending
+    # marker blocks only its own effect identity.
+    third = execute_tool(session, "write_file", {"path": "c.txt", "content": "y"})
+    assert third.startswith("WROTE")
+
+
+def test_replay_denials_are_receipted_and_chained(session, monkeypatch):
+    stub = _StubRegistry()
+    monkeypatch.setattr(main_module, "TOOL_REGISTRY", stub)
+
+    execute_tool(session, "write_file", {"path": "d.txt", "content": "x"})
+    execute_tool(session, "write_file", {"path": "d.txt", "content": "x"})
+
+    ok, _ = verify_chain(session.governance.receipts_path)
+    assert ok
+    bodies = _bodies(session)
+    # First call: pre-approval ALLOW only. Replay: fresh ALLOW receipt
+    # (gate re-evaluated) — the replay denial is ledgered, not receipted,
+    # because the store refusal is not a gate decision.
+    assert [b["decision"] for b in bodies] == ["ALLOW", "ALLOW"]

@@ -13,7 +13,7 @@ from rich.panel import Panel
 from rich.table import Table
 from u1_companion.gate import DECISION_ALLOW, DECISION_DENY
 
-from u1cli.governance import GOVERNANCE_ERROR_TOKEN, GateDecision
+from u1cli.governance import GOVERNANCE_ERROR_TOKEN, GateDecision, Governance
 from u1cli.registry import UnknownToolError
 from u1cli.session import Session
 from u1cli.tools import TOOL_REGISTRY
@@ -85,6 +85,42 @@ def describe_action(name: str, args: dict[str, Any]) -> str:
     if name == "shell_exec":
         return str(args.get("command", ""))
     return f"{name} {json.dumps(args, ensure_ascii=False)}"
+
+
+def _replay_denial(session: Session, name: str, args: dict[str, Any], token: str, start: float) -> str:
+    """Fixed-token replay denial to the model; the effect is not re-run."""
+    text = f"DENIED by policy: {token}"
+    session.record_execution(
+        name,
+        args,
+        outcome=text,
+        duration_ms=(time.monotonic() - start) * 1000,
+        gate_decision=DECISION_DENY,
+        gate_reason=token,
+        receipt_hash=session.governance.last_receipt_hash,
+    )
+    return text
+
+
+def _run_effect(session: Session, name: str, args: dict[str, Any], gov: Governance, start: float) -> str:
+    """Execute one reserved effect, then confirm it and ledger the outcome.
+
+    The consume reservation precedes this call (spec D7); the confirm
+    follows the effect, and cost is realized only for effects that ran.
+    """
+    try:
+        result = TOOL_REGISTRY.execute(name, args, session)
+    except Exception as exc:  # noqa: BLE001 — tool failures are results, not crashes (pyproject rationale)
+        # An exception means the effect's outcome is unknown (it may have
+        # half-run): the reservation stays pending, so a retry of the same
+        # effect is refused rather than silently re-executed.
+        result = f"ERROR: {exc}"
+    else:
+        gov.record_effect()
+        if gov.is_effectful(name):
+            gov.confirm_effect(name, args)
+    session.record_execution(name, args, outcome=result, duration_ms=(time.monotonic() - start) * 1000)
+    return result
 
 
 def _policy_denial(session: Session, name: str, args: dict[str, Any], decision: GateDecision, start: float) -> str:
@@ -180,15 +216,17 @@ def execute_tool(session: Session, name: str, args: dict[str, Any]) -> str:
         if not decision.allowed:
             return _policy_denial(session, name, args, decision, start)
 
-    try:
-        result = TOOL_REGISTRY.execute(name, args, session)
-    except Exception as exc:
-        result = f"ERROR: {exc}"
-    else:
-        # Cost is realized only for effects that actually ran.
-        gov.record_effect()
-    session.record_execution(name, args, outcome=result, duration_ms=(time.monotonic() - start) * 1000)
-    return result
+    # At-most-once: the effect's single execution is reserved before it
+    # runs and confirmed after (spec D7). Read-only tools skip this I/O.
+    if gov.is_effectful(name):
+        try:
+            denied_token = gov.consume_effect(name, args)
+        except Exception as exc:
+            return _governance_error(session, name, args, start, exc)
+        if denied_token is not None:
+            return _replay_denial(session, name, args, denied_token, start)
+
+    return _run_effect(session, name, args, gov, start)
 
 
 def endpoint(cfg: dict[str, Any]) -> str:

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from u1_companion.consent import ConsentService, ConsentToken
-from u1_companion.envelope import ContentClass, RouteEnvelope, Tier
+from u1_companion.envelope import ContentClass, RouteEnvelope, Tier, canonical_json, sha256_hex
 from u1_companion.gate import (
     DECISION_DENY,
     CostLedger,
@@ -33,7 +33,14 @@ from u1_companion.gate import (
     evaluate,
 )
 from u1_companion.policy import ClassRoute, RoutingPolicy
-from u1_companion.receipts import ReceiptBody, ReceiptWriter
+from u1_companion.receipts import (
+    REPLAY_ALREADY_CONSUMED,
+    REPLAY_GRANTED,
+    REPLAY_STALE_PENDING,
+    ReceiptBody,
+    ReceiptWriter,
+    ReplayStore,
+)
 
 from u1cli.workspace import workspace_root
 
@@ -70,6 +77,29 @@ TOOL_CONTENT_CLASSES: dict[str, ContentClass] = {
 # Fixed denial token for any gate-side failure (spec D2). Never an
 # "ERROR:" string: retryable-looking text is a fail-open hole.
 GOVERNANCE_ERROR_TOKEN = "governance_error"  # noqa: S105 — denial token, not a credential
+
+# Replay-store denials surface to the model as fixed snake_case tokens
+# built from the store's own reason strings (spec D7).
+REPLAY_DENIED_TOKENS = {
+    REPLAY_ALREADY_CONSUMED: "already_consumed",
+    REPLAY_STALE_PENDING: REPLAY_STALE_PENDING,
+}
+
+# Effectful tools carry ReplayStore consume/confirm discipline (spec D7);
+# read-only tools are gate-evaluated but never replay-gated.
+REPLAY_GATED_TOOLS = frozenset({"shell_exec", "write_file"})
+
+
+def replay_key(name: str, args: dict[str, Any]) -> str:
+    """Deterministic identity of an effect: tool name plus canonical args.
+
+    The ReplayStore keys by effect identity, not by one-shot receipt hash:
+    two fresh gate evaluations of the same call must land on the same
+    replay slot for a replayed identical effectful call to read as
+    already consumed. The same canonical-JSON discipline that hashes
+    envelopes hashes this key.
+    """
+    return sha256_hex(canonical_json({"tool": name, "args": args}))
 
 
 def build_tool_policy() -> RoutingPolicy:
@@ -122,6 +152,7 @@ class Governance:
         self.consent = ConsentService(secrets.token_bytes(32))
         self.consent.register_approver(APPROVER_ID, Tier.EXTERNAL)
         self.cost_ledger = CostLedger(self.policy)
+        self.replay_store = ReplayStore(str(self.session_dir / "replay.json"))
         # The token minted for the most recent approved dangerous effect —
         # evidence of what the human approved, inspectable after the fact.
         self.last_token: ConsentToken | None = None
@@ -182,6 +213,26 @@ class Governance:
     def record_effect(self) -> None:
         """Realized cost of one executed effect — the post-effect duty."""
         self.cost_ledger.record(GOVERNANCE_PROVIDER, COST_UNITS_PER_EFFECT)
+
+    def is_effectful(self, name: str) -> bool:
+        """Whether this tool carries consume/confirm replay discipline (D7)."""
+        return name in REPLAY_GATED_TOOLS
+
+    def consume_effect(self, name: str, args: dict[str, Any]) -> str | None:
+        """Reserve the one execution of an effectful call, pre-effect.
+
+        Returns ``None`` when the effect may proceed, or the fixed denial
+        token when the store refuses (already consumed, or a prior attempt
+        left a pending marker that demands a fresh evaluation).
+        """
+        state = self.replay_store.consume(replay_key(name, args))
+        if state == REPLAY_GRANTED:
+            return None
+        return REPLAY_DENIED_TOKENS[state]
+
+    def confirm_effect(self, name: str, args: dict[str, Any]) -> None:
+        """Mark the reserved effect completed — the post-effect duty."""
+        self.replay_store.confirm(replay_key(name, args))
 
     def write_governance_error_receipt(self) -> str:
         """Receipt a gate-side failure (spec D2: receipt where writable).
