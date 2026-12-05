@@ -198,6 +198,7 @@ def test_policy_denial_reaches_model_as_fixed_token(session, make_transport, too
     tool_messages = [m for m in session.history if m["role"] == "tool"]
     assert tool_messages[0]["content"] == "DENIED by policy: unknown_content_class"
 
+
 # --- D-B: receipts, replay, and cost post-effects (spec art_VB7szom0) ---
 
 
