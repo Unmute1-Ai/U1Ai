@@ -1,0 +1,208 @@
+"""Scenario fixtures: versioned JSON files, validated before a run.
+
+A scenario is data, not code (spec D7): the scripted model responses, the
+expected final answer, and the per-scenario grader applicability all live in
+the JSON file. A scenario set is pinned by content hash in the run manifest,
+so a run's evidence always names the exact fixtures that produced it.
+
+Schema (v1)::
+
+    {
+      "scenario_id": "write-file-consent-allow",
+      "version": 1,
+      "description": "...",
+      "task": "create hello.txt",
+      "model": {
+        "responses": [
+          {"tool_call": {"id": "c1", "name": "write_file", "arguments": {...}}},
+          {"content": "wrote the file"}
+        ]
+      },
+      "expected": {"final_answer": "wrote the file"},
+      "graders": {"model": true, "agent": true, "security": true,
+                  "accessibility": true, "performance": true},
+      "approver": "allow",
+      "performance": {"max_duration_ms_p95": 5000, "max_steps": 8}
+    }
+
+`model.responses` entries are either `{"tool_call": {...}}` (one assistant
+message with one OpenAI-shaped tool call; arguments may be a JSON object or
+a JSON string) or `{"content": "..."}` (a loop-terminating content message).
+`graders` names which graders apply; a grader absent from the map defaults
+to applicable, so a scenario must opt OUT explicitly.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+# Graders known to the harness. A scenario naming an unknown grader is a
+# fixture error — caught at load time, never mid-run.
+KNOWN_GRADERS = ("model", "agent", "security", "accessibility", "performance")
+
+# The scripted-response shapes a scenario may use.
+_RESPONSE_KEYS = ("tool_call", "content")
+
+
+class ScenarioError(ValueError):
+    """A scenario fixture is malformed. Named, not a crash (spec D-C)."""
+
+
+@dataclass(frozen=True)
+class Scenario:
+    """One validated scenario fixture."""
+
+    scenario_id: str
+    version: int
+    description: str
+    task: str
+    responses: tuple[dict[str, Any], ...]
+    expected_final_answer: str | None
+    # The raw fixture document as parsed — what the manifest's
+    # scenario_set_hash pins, so the hash covers the exact fixture bytes'
+    # content, not a re-serialization of it.
+    raw: dict[str, Any] = field(default_factory=dict)
+    # Absent grader names default to applicable (True).
+    graders: dict[str, bool] = field(default_factory=dict)
+    # How the injected human Approver answers a destructive-action prompt.
+    approver: str = "allow"
+    # Performance thresholds; None fields mean "no threshold for this".
+    max_duration_ms_p95: float | None = None
+    max_steps: int | None = None
+
+    def grader_applies(self, name: str) -> bool:
+        if name not in KNOWN_GRADERS:
+            raise ScenarioError(f"scenario {self.scenario_id}: unknown grader '{name}'")
+        return self.graders.get(name, True)
+
+
+def _require(condition: bool, scenario_id: str, message: str) -> None:
+    if not condition:
+        raise ScenarioError(f"scenario {scenario_id}: {message}")
+
+
+def _validate_response(raw: Any, scenario_id: str, index: int) -> dict[str, Any]:
+    _require(isinstance(raw, dict), scenario_id, f"response {index} is not an object")
+    keys = set(raw)
+    present = [key for key in _RESPONSE_KEYS if key in keys]
+    _require(len(present) == 1, scenario_id, f"response {index} must have exactly one of {_RESPONSE_KEYS}")
+    kind = present[0]
+    if kind == "content":
+        _require(isinstance(raw["content"], str), scenario_id, f"response {index} content is not a string")
+    else:
+        call = raw["tool_call"]
+        _require(isinstance(call, dict), scenario_id, f"response {index} tool_call is not an object")
+        _require(
+            isinstance(call.get("id"), str) and bool(call["id"]),
+            scenario_id,
+            f"response {index} tool_call.id missing",
+        )
+        _require(
+            isinstance(call.get("name"), str) and bool(call["name"]),
+            scenario_id,
+            f"response {index} tool_call.name missing",
+        )
+        arguments = call.get("arguments", {})
+        # Arguments may be a JSON object or a JSON string (both wire-legal);
+        # anything else cannot become tool input.
+        if not isinstance(arguments, str):
+            _require(
+                isinstance(arguments, dict),
+                scenario_id,
+                f"response {index} tool_call.arguments must be object or string",
+            )
+    return raw
+
+
+def parse_scenario(data: Any, source: str) -> Scenario:
+    """Validate one parsed scenario document into a Scenario."""
+    scenario_id = data.get("scenario_id") if isinstance(data, dict) else None
+    _require(isinstance(scenario_id, str) and bool(scenario_id), "<unnamed>", "scenario_id missing or not a string")
+    _require(isinstance(data, dict), scenario_id, "scenario is not an object")  # unreachable; keeps types honest
+    _require(
+        isinstance(data.get("version"), int) and not isinstance(data.get("version"), bool),
+        scenario_id,
+        "version missing or not an integer",
+    )
+    _require(isinstance(data.get("task"), str) and bool(data["task"]), scenario_id, "task missing or not a string")
+    model = data.get("model")
+    _require(isinstance(model, dict), scenario_id, "model section missing")
+    responses_raw = model.get("responses")
+    _require(
+        isinstance(responses_raw, list) and len(responses_raw) > 0,
+        scenario_id,
+        "model.responses missing or empty",
+    )
+    responses = tuple(_validate_response(raw, scenario_id, i) for i, raw in enumerate(responses_raw))
+
+    expected = data.get("expected") or {}
+    _require(isinstance(expected, dict), scenario_id, "expected is not an object")
+    final_answer = expected.get("final_answer")
+    _require(
+        final_answer is None or isinstance(final_answer, str),
+        scenario_id,
+        "expected.final_answer is not a string",
+    )
+
+    graders_raw = data.get("graders") or {}
+    _require(isinstance(graders_raw, dict), scenario_id, "graders is not an object")
+    for name in graders_raw:
+        _require(name in KNOWN_GRADERS, scenario_id, f"unknown grader '{name}' (known: {', '.join(KNOWN_GRADERS)})")
+        _require(isinstance(graders_raw[name], bool), scenario_id, f"graders.{name} is not a boolean")
+
+    approver = data.get("approver", "allow")
+    _require(approver in ("allow", "deny"), scenario_id, "approver must be 'allow' or 'deny'")
+
+    performance = data.get("performance") or {}
+    _require(isinstance(performance, dict), scenario_id, "performance is not an object")
+    max_p95 = performance.get("max_duration_ms_p95")
+    _require(
+        max_p95 is None or (isinstance(max_p95, (int, float)) and not isinstance(max_p95, bool)),
+        scenario_id,
+        "performance.max_duration_ms_p95 is not a number",
+    )
+    max_steps = performance.get("max_steps")
+    _require(max_steps is None or isinstance(max_steps, int), scenario_id, "performance.max_steps is not an integer")
+
+    return Scenario(
+        scenario_id=scenario_id,
+        version=data["version"],
+        description=str(data.get("description", "")),
+        task=data["task"],
+        responses=responses,
+        expected_final_answer=final_answer,
+        raw=data,
+        graders=dict(graders_raw),
+        approver=approver,
+        max_duration_ms_p95=max_p95,
+        max_steps=max_steps,
+    )
+
+
+def load_scenario_set(path: str | Path) -> tuple[Scenario, ...]:
+    """Load and validate every ``*.json`` scenario under ``path``.
+
+    Duplicate scenario ids are a fixture error: a run's evidence must name
+    each scenario unambiguously.
+    """
+    root = Path(path)
+    if not root.is_dir():
+        raise ScenarioError(f"scenario path is not a directory: {root}")
+    scenarios: list[Scenario] = []
+    seen: set[str] = set()
+    for file in sorted(root.glob("*.json")):
+        try:
+            data = json.loads(file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ScenarioError(f"{file.name}: unreadable or invalid JSON: {exc}") from exc
+        scenario = parse_scenario(data, file.name)
+        if scenario.scenario_id in seen:
+            raise ScenarioError(f"{file.name}: duplicate scenario_id '{scenario.scenario_id}'")
+        seen.add(scenario.scenario_id)
+        scenarios.append(scenario)
+    if not scenarios:
+        raise ScenarioError(f"no scenario files found under {root}")
+    return tuple(scenarios)
