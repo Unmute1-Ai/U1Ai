@@ -1,0 +1,85 @@
+# OD-9 D8: harness unit tests gate merges; full eval runs are dispatched,
+# never merge-gated — eval runs produce evidence, and CI must not go flaky
+# on model nondeterminism.
+name: u1-eval
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'evalharness/**'
+      - '.github/workflows/u1-eval.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  unit-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        python-version: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install the three packages editable, in dependency order
+        run: |
+          # OD-8 D8 install order: companion -> cli -> evalharness, with an
+          # import smoke check after each so a failure names the package.
+          python -m pip install --no-cache-dir -e 'u1-companion/v0.1'
+          python -c "import u1_companion.gate; print('u1_companion import ok')"
+          python -m pip install --no-cache-dir -e cli/
+          python -c "import u1cli.session; print('u1cli import ok')"
+          python -m pip install --no-cache-dir -e evalharness/
+          python -c "import u1_eval.runner; print('u1_eval import ok')"
+          python -m pip install --no-cache-dir 'pytest>=8,<9' 'ruff>=0.8,<1'
+      - name: Lint (ruff check + format)
+        run: |
+          cd evalharness
+          python -m ruff check .
+          python -m ruff format --check .
+      - name: Run the harness unit tests
+        run: |
+          python -m pytest evalharness/tests -q
+  eval-run:
+    # Evidence production only (D8): dispatched runs execute the full
+    # fixture set offline and upload the five run artifacts. A failing
+    # scenario verdict is evidence, not a CI failure — the run command
+    # exits zero once the artifacts are written.
+    if: github.event_name == 'workflow_dispatch'
+    needs: unit-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the three packages editable, in dependency order
+        run: |
+          python -m pip install --no-cache-dir -e 'u1-companion/v0.1'
+          python -m pip install --no-cache-dir -e cli/
+          python -m pip install --no-cache-dir -e evalharness/
+      - name: Run the full fixture set offline
+        run: |
+          python -m u1_eval run --scenarios evalharness/scenarios --out-dir eval-run
+      - name: Upload the run artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: u1-eval-run
+          path: |
+            eval-run/trace.jsonl
+            eval-run/receipts.jsonl
+            eval-run/manifest.json
+            eval-run/report.json
+            eval-run/report.md
+          if-no-files-found: error
