@@ -34,14 +34,27 @@ class Tier(IntEnum):
 
 
 class ContentClass(str, Enum):
-    """What the payload expresses. Classes route differently; they are not
-    refused for being adult. Classification is caller-declared in v0.1 and
-    policy-floor-checked (see policy.py); automated classification is a
-    later milestone."""
+    """What a governed request is. Classes route differently.
+
+    Two vocabularies share the tier ladder: companion-domain classes say
+    what a payload *expresses* (``general`` / ``adult_themed`` /
+    ``explicit``); tool-action classes (OD-8 D1) say what a runtime tool
+    *does* — the U1 runtime maps its five tools onto these one-to-one, and
+    a tool without a mapped class is denied by construction. Classification
+    is caller-declared in v0.1 and policy-floor-checked (see policy.py);
+    automated classification is a later milestone.
+    """
 
     GENERAL = "general"
     ADULT_THEMED = "adult_themed"
     EXPLICIT = "explicit"
+
+    # Tool-action classes (OD-8 D1).
+    FILE_READ = "file_read"
+    FILE_WRITE = "file_write"
+    SHELL_EXEC = "shell_exec"
+    LIST_FILES = "list_files"
+    GIT_STATUS = "git_status"
 
 
 def canonical_json(value: Any) -> str:
