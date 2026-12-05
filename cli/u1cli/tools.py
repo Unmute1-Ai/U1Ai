@@ -58,9 +58,8 @@ def _git_status(args: dict[str, Any], session: Session) -> str:
 
 # --- search_docs: gated, read-only grounding over a plain-file corpus ---
 
-# The per-tenant corpus directory (spec OD-10 D-2), relative to the
-# workspace. D-C's tenant profiles name the tenant; until then the
-# placeholder tenant is "default".
+# The corpus directory when no tenant profile names one (OD-10 D-C): a
+# tenant profile selects its own corpus via cfg["corpus_root"].
 CORPUS_ROOT_DEFAULT = "corpus/default"
 
 # list_files' 300-entry pattern: a bounded scan keeps retrieval
@@ -115,6 +114,14 @@ def _corpus_documents(root: Path) -> list[Path]:
         if path.is_file() and path.suffix.lower() in CORPUS_SUFFIXES and _is_within(corpus, path)
     ]
     return files[:MAX_CORPUS_FILES]
+
+
+def corpus_document_count(cfg: dict[str, Any]) -> int:
+    """How many corpus documents this tenant's retrieval can see (doctor)."""
+    root = corpus_root(cfg)
+    if not root.exists() or not root.is_dir():
+        return 0
+    return len(_corpus_documents(root))
 
 
 def parse_query(query: str) -> list[str]:
