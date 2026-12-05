@@ -43,7 +43,10 @@ from u1_eval.report import (
 from u1_eval.scenarios import Scenario
 from u1_eval.trace import build_trace_event, write_trace
 
-PROMPT_VERSION = "u1cli-system-prompt/v1"
+# OD-10 D-9: the grounding-aware system prompt (retrieval before corpus
+# answers, cite sources) is a prompt-version bump. The manifest pins this
+# string, which is how the harness gates prompt changes.
+PROMPT_VERSION = "u1cli-system-prompt/v2"
 
 # Fixed model identity for the scripted offline runs; recorded in the trace
 # and manifest so a live-model run later can be told apart from this one.

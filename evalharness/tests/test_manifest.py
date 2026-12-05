@@ -66,7 +66,8 @@ def test_policy_identity_matches_receipts(run_simple):
     body = first["body"]
     assert manifest["policy_version"] == body["policy_version"]
     assert manifest["policy_hash"] == body["policy_hash"]
-    assert manifest["policy_version"] == "u1-runtime-tool-policy/v1"
+    # OD-10 D-3: the grounding policy bump means every manifest pins v2.
+    assert manifest["policy_version"] == "u1-runtime-tool-policy/v2"
 
 
 def test_manifest_written_last_and_stable(run_simple):
