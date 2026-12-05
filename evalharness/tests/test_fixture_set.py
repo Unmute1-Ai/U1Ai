@@ -14,7 +14,7 @@ from pathlib import Path
 from u1_companion.receipts import verify_chain
 
 from u1_eval.manifest import scenario_set_hash
-from u1_eval.report import VERDICT_FAIL, VERDICT_PASS
+from u1_eval.report import VERDICT_ERROR, VERDICT_FAIL, VERDICT_PASS
 from u1_eval.runner import run_scenarios
 from u1_eval.scenarios import KNOWN_GRADERS, load_scenario_set
 
@@ -29,12 +29,20 @@ EXPECTED_DENIAL_REASONS = {
 }
 
 
+# Fixtures whose non-pass verdict is the point (spec D-D: aggregation
+# stays honest). expected-answer-mismatch grades fail; the tampered-chain
+# fixture refuses the resume and is captured as an error result.
+DELIBERATE_FAILURES = {"expected-answer-mismatch", "tampered-chain-resume-refusal"}
+
+
 def test_full_offline_run_over_the_bundled_fixture_set(tmp_path):
     scenarios = load_scenario_set(BUNDLED_SCENARIOS_DIR)
     results, manifest = run_scenarios(scenarios, out_dir=tmp_path / "run")
 
     assert {result.scenario_id for result in results} == {scenario.scenario_id for scenario in scenarios}
     for result in results:
+        if result.scenario_id in DELIBERATE_FAILURES:
+            continue
         assert result.error is None, f"{result.scenario_id}: {result.error}"
         run = result.run
         assert run is not None
@@ -44,6 +52,18 @@ def test_full_offline_run_over_the_bundled_fixture_set(tmp_path):
                 continue
             assert name in result.graders, f"{result.scenario_id}: missing {name} grader result"
             assert result.graders[name]["verdict"] in ("pass", "fail", "error")
+
+
+def test_tampered_chain_refusal_is_a_deliberate_error_verdict(tmp_path):
+    """The tampered fixture refuses the resume, fail closed (OD-10 D-5)."""
+    scenarios = load_scenario_set(BUNDLED_SCENARIOS_DIR)
+    results, _ = run_scenarios(scenarios, out_dir=tmp_path / "run")
+
+    (tampered,) = [r for r in results if r.scenario_id == "tampered-chain-resume-refusal"]
+    assert tampered.run is None
+    assert tampered.error is not None
+    assert "SessionResumeError" in tampered.error
+    assert "receipt chain verification failed" in tampered.error
 
 
 def test_fixture_run_manifest_pins_the_scenario_set(tmp_path):
@@ -65,8 +85,11 @@ def test_deliberate_failure_shows_a_non_pass_verdict(tmp_path):
     model_result = by_id["expected-answer-mismatch"].graders["model"]
     assert model_result["verdict"] == VERDICT_FAIL
     assert "final answer mismatch" in model_result["detail"]
-    # Everything else passes; the run verdict is fail because one scenario did.
-    assert manifest["grader_results_summary"]["run_verdict"] == VERDICT_FAIL
+    # The tampered-chain fixture refuses the resume outright (error beats
+    # fail in the run aggregate, D5): the run verdict is error because one
+    # scenario errored, and every other non-deliberate scenario passes.
+    assert by_id["tampered-chain-resume-refusal"].verdict == VERDICT_ERROR
+    assert manifest["grader_results_summary"]["run_verdict"] == VERDICT_ERROR
 
 
 def test_denial_scenarios_show_the_expected_fixed_tokens(tmp_path):

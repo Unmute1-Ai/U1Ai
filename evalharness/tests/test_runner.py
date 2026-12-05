@@ -168,8 +168,14 @@ def test_injectable_clock_reaches_governance(tmp_path, simple_scenario):
 # differs run to run even when every decision in it is identical.
 
 
-def _stable_ledger_signature(run: CompletedRun) -> list[tuple[Any, ...]]:
-    """The decision-relevant ledger sequence, minus volatile fields."""
+def _stable_ledger_signature(run: CompletedRun | None) -> Any:
+    """The decision-relevant ledger sequence, minus volatile fields.
+
+    A resumed-tamper fixture refuses the resume and produces no run
+    evidence (D-5): its signature is the plain marker None.
+    """
+    if run is None:
+        return None
     return [
         (
             row["tool"],

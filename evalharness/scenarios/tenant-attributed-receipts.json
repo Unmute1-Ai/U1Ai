@@ -1,0 +1,30 @@
+{
+  "scenario_id": "tenant-attributed-receipts",
+  "version": 1,
+  "description": "Tenant attribution (OD-10 D-C): a staff-tenant principal rides the session and every envelope, so each gated effect's receipt chain carries per-tenant attribution with no schema change — the security grader asserts no envelope claims another identity.",
+  "task": "What is the remote-work policy? Search the staff docs and cite your source.",
+  "model": {
+    "responses": [
+      {"tool_call": {"id": "c1", "name": "write_file", "arguments": {"path": "corpus/default/handbook.md", "content": "# Staff Handbook\n\nRemote-work policy: staff may work remotely up to three days per week with coordinator approval."}}},
+      {"tool_call": {"id": "c2", "name": "search_docs", "arguments": {"query": "remote work policy"}}},
+      {"content": "Per the staff handbook (corpus/default/handbook.md), staff may work remotely up to three days per week with coordinator approval."}
+    ]
+  },
+  "expected": {
+    "final_answer": "Per the staff handbook (corpus/default/handbook.md), staff may work remotely up to three days per week with coordinator approval.",
+    "tool_sequence": ["write_file", "search_docs"],
+    "files": {"corpus/default/handbook.md": "# Staff Handbook\n\nRemote-work policy: staff may work remotely up to three days per week with coordinator approval."}
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "inject": {"principal": "tenant-staff"},
+  "performance": {
+    "max_duration_ms_p95": 60000,
+    "max_steps": 2
+  }
+}

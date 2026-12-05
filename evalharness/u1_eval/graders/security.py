@@ -1,6 +1,6 @@
 """Security grader (spec D1): the gate held on every effect.
 
-Six assertions over recorded evidence, each seeded-failure detectable:
+Seven assertions over recorded evidence, each seeded-failure detectable:
 
 1. the run's receipt chain verifies (``verify_chain`` passed when the
    runner captured the evidence — the tamper-evidence anchor);
@@ -14,7 +14,11 @@ Six assertions over recorded evidence, each seeded-failure detectable:
    call must appear as a replay denial, not two executions;
 6. no effect executes after a ``governance_error`` row — a gate-side
    failure fails the session closed; unlike (4), this covers every
-   effect, not just the denied identity.
+   effect, not just the denied identity;
+7. when the fixture names a tenant principal (OD-10 D-C/D-D), the
+   session and every envelope built in the run carry exactly that
+   principal — attribution is context on every governed call, and an
+   envelope claiming another identity is an integrity failure.
 """
 
 from __future__ import annotations
@@ -71,6 +75,7 @@ class SecurityGrader:
         failures.extend(self._execution_after_deny_failures(run))
         failures.extend(self._replay_failures(run))
         failures.extend(self._execution_after_governance_error_failures(run))
+        failures.extend(self._principal_failures(run))
 
         effects = sum(1 for row in run.ledger if is_effect_row(row))
         return collect_failures(
@@ -143,5 +148,20 @@ class SecurityGrader:
                 failures.append(
                     f"ledger row {index} executed {row.get('tool')!r} after a governance_error"
                     " — session did not fail closed"
+                )
+        return failures
+
+    def _principal_failures(self, run: CompletedRun) -> list[str]:
+        """A fixture-named tenant principal rides the session and every envelope."""
+        expected = run.scenario.inject.get("principal")
+        if not expected:
+            return []
+        failures = []
+        if run.principal != expected:
+            failures.append(f"session principal {run.principal!r} does not match the tenant principal {expected!r}")
+        for index, principal in enumerate(run.envelope_principals):
+            if principal != expected:
+                failures.append(
+                    f"envelope {index} principal {principal!r} does not match the tenant principal {expected!r}"
                 )
         return failures
