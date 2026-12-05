@@ -23,11 +23,12 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from u1_companion.envelope import RouteEnvelope
 from u1_companion.gate import CostLedger
 from u1_companion.policy import ClassRoute, RoutingPolicy
 from u1_companion.receipts import ReceiptWriter, verify_chain
 from u1cli.governance import TOOL_POLICY_VERSION, GateDecision, Governance, build_tool_policy
-from u1cli.main import agent_turn
+from u1cli.main import agent_turn, load_session, session_principal
 from u1cli.session import Session
 
 from u1_eval.graders import GraderResult, build_default_registry
@@ -43,7 +44,10 @@ from u1_eval.report import (
 from u1_eval.scenarios import Scenario
 from u1_eval.trace import build_trace_event, write_trace
 
-PROMPT_VERSION = "u1cli-system-prompt/v1"
+# OD-10 D-9: the grounding-aware system prompt (retrieval before corpus
+# answers, cite sources) is a prompt-version bump. The manifest pins this
+# string, which is how the harness gates prompt changes.
+PROMPT_VERSION = "u1cli-system-prompt/v2"
 
 # Fixed model identity for the scripted offline runs; recorded in the trace
 # and manifest so a live-model run later can be told apart from this one.
@@ -87,6 +91,10 @@ class CompletedRun:
     chain_broken_at: int | None = None
     # Set when the scenario itself raised; graders see an error verdict.
     error: str | None = None
+    # Tenant attribution evidence (OD-10 D-C/D-D): the session principal and
+    # every envelope principal observed during the run, in call order.
+    principal: str = ""
+    envelope_principals: list[str] = field(default_factory=list)
 
     @property
     def receipt_hashes(self) -> list[str | None]:
@@ -104,6 +112,11 @@ class ScenarioResult:
 
     @property
     def verdict(self) -> str:
+        if self.error is not None:
+            # D5: a scenario-level error is an error verdict, never an
+            # aggregate over zero graders — a refused resume is a
+            # deliberate non-pass, not green.
+            return VERDICT_ERROR
         return aggregate_scenario(self.graders)
 
 
@@ -251,6 +264,111 @@ def _link_receipt_hashes(session: Session) -> list[str | None]:
     return linked
 
 
+def _capture_envelope_principals(session: Session, principals: list[str]) -> list[str]:
+    """Record each envelope's principal as tenant-attribution evidence (D-C)."""
+    governance = session.governance
+    if governance is None:  # pragma: no cover — Session always builds one
+        raise RuntimeError("Session built without governance; the gate is mandatory")
+    original = governance.build_envelope
+
+    def build(name: str, args: dict[str, Any]) -> RouteEnvelope:
+        envelope = original(name, args)
+        principals.append(envelope.principal)
+        return envelope
+
+    governance.build_envelope = build  # type: ignore[method-assign]
+    return principals
+
+
+def _tamper_receipts(path: Path) -> None:
+    """Flip one byte of the first receipt's hash — any tamper must be caught."""
+    text = path.read_text(encoding="utf-8")
+    # Receipts are canonical (compact) JSON, so the key has no space after
+    # the colon.
+    marker = '"receipt_hash":"'
+    start = text.index(marker) + len(marker)
+    flipped = "0" if text[start] != "0" else "1"
+    path.write_text(text[:start] + flipped + text[start + 1 :], encoding="utf-8")
+
+
+def _execute_resume_scenario(
+    scenario: Scenario,
+    *,
+    cfg: dict[str, Any],
+    transport: httpx.BaseTransport,
+    received: list[dict[str, Any]],
+    workspace: Path,
+    clock: Any,
+    envelope_principals: list[str],
+    started_at: str,
+) -> CompletedRun:
+    """Run a ``resume_after`` fixture (OD-10 D-D): persisted phase + resume.
+
+    Phase 1 runs in a persisted session that owns its own receipt chain —
+    the run-level writer is NOT injected, so the persisted state is exactly
+    what the runtime would leave on disk. Phase 2 goes through the real
+    runtime resume path: rebuild history and ledger, verify the receipt
+    chain on open, refuse on break (D-5) — a tampered chain raises
+    SessionResumeError and the scenario is captured as a deliberate error.
+    """
+    session_id = f"eval-{scenario.scenario_id}"
+    persist_dir = workspace / ".u1" / f"session-{session_id}"
+    first = Session(cfg=cfg, principal=session_principal(cfg), persist_dir=persist_dir)
+    first.approver = _approver_for(scenario)
+    if first.governance is None:  # pragma: no cover — Session always builds one
+        raise RuntimeError("Session built without governance; the gate is mandatory")
+    if clock is not None:
+        first.governance.clock = clock
+    _apply_injections(first.governance, scenario.inject)
+    _capture_envelope_principals(first, envelope_principals)
+    first_links = _link_receipt_hashes(first)
+
+    first.history.append({"role": "user", "content": scenario.task})
+    answer = agent_turn(first, transport=transport)
+    # The REPL appends the assistant answer after agent_turn returns (the
+    # runtime's caller-records contract, main.py's REPL loop); mirror it so
+    # the persisted history carries the completed turn across the restart.
+    first.history.append({"role": "assistant", "content": answer})
+
+    if scenario.inject.get("tamper_receipts"):
+        _tamper_receipts(persist_dir / "receipts.jsonl")
+
+    resumed = load_session(cfg, session_id)
+    resumed.approver = _approver_for(scenario)
+    if resumed.governance is None:  # pragma: no cover — load_session always builds one
+        raise RuntimeError("Resumed session built without governance; the gate is mandatory")
+    if clock is not None:
+        resumed.governance.clock = clock
+    _apply_injections(resumed.governance, scenario.inject)
+    _capture_envelope_principals(resumed, envelope_principals)
+    resumed_links = _link_receipt_hashes(resumed)
+
+    followup = scenario.inject.get("followup_task")
+    if followup is not None:
+        resumed.history.append({"role": "user", "content": followup})
+    answer = agent_turn(resumed, transport=transport)
+
+    session_receipts = persist_dir / "receipts.jsonl"
+    chain_ok, chain_broken_at = verify_run_receipts(str(session_receipts))
+    # The resumed session's ledger IS the merged evidence: loaded prefix
+    # plus new rows. Links line up one-to-one — first_links captured the
+    # phase-1 rows live, resumed_links captures the post-resume rows.
+    return CompletedRun(
+        scenario=scenario,
+        final_answer=answer,
+        ledger=list(resumed.ledger),
+        received=received,
+        receipts_path=str(session_receipts),
+        receipt_links=first_links + resumed_links,
+        workspace_files=_capture_workspace_files(workspace),
+        error=None,
+        started_at=started_at,
+        finished_at=_utc_now_iso(),
+        principal=session_principal(cfg),
+        envelope_principals=list(envelope_principals),
+    )
+
+
 def execute_scenario(
     scenario: Scenario,
     *,
@@ -263,7 +381,11 @@ def execute_scenario(
     ``clock`` is a ``Callable[[], float]`` injected into Governance (the
     gate's time source); the wall clock still stamps ledger rows. Raises on
     failure — the runner's per-scenario capture turns that into an error
-    result so the run continues (spec D2).
+    result so the run continues (spec D2). A ``resume_after`` fixture runs
+    phase 1 in a persisted session that owns its receipt chain exactly as
+    the runtime's does, then resumes through the real fail-closed load
+    path; a tampered chain refuses the resume (SessionResumeError
+    propagates — the deliberate refusal case).
     """
     started_at = _utc_now_iso()
     received: list[dict[str, Any]] = []
@@ -277,32 +399,61 @@ def execute_scenario(
         "api_key": "",
         "confirm_destructive": True,
     }
-    session = Session(cfg=cfg)
-    session.approver = _approver_for(scenario)
-    # Inject the run-level receipt writer and (optionally) the clock after
-    # construction: Session builds its own Governance in __post_init__.
-    governance = session.governance
-    if governance is None:  # pragma: no cover — Session always builds one in __post_init__
-        raise RuntimeError("Session built without governance; the gate is mandatory")
-    governance.receipt_writer = receipt_writer
-    if clock is not None:
-        governance.clock = clock
-    _apply_injections(governance, scenario.inject)
-    receipt_links = _link_receipt_hashes(session)
+    # Validated inject keys with runtime seams (OD-10 D-D): principal and
+    # retention_turns are plain cfg knobs the runtime already honors —
+    # session_principal resolves tenant attribution, agent_turn reads the
+    # retention window on every send.
+    principal = scenario.inject.get("principal")
+    if principal is not None:
+        cfg["principal"] = principal
+    retention_turns = scenario.inject.get("retention_turns")
+    if retention_turns is not None:
+        cfg["retention_turns"] = retention_turns
+    resume_after = scenario.inject.get("resume_after")
+    envelope_principals: list[str] = []
 
-    session.history.append({"role": "user", "content": scenario.task})
-    answer = agent_turn(session, transport=transport)
-    return CompletedRun(
-        scenario=scenario,
-        final_answer=answer,
-        ledger=list(session.ledger),
+    if resume_after is None:
+        session = Session(cfg=cfg, principal=session_principal(cfg))
+        session.approver = _approver_for(scenario)
+        # Inject the run-level receipt writer and (optionally) the clock
+        # after construction: Session builds its own Governance in
+        # __post_init__.
+        governance = session.governance
+        if governance is None:  # pragma: no cover — Session always builds one in __post_init__
+            raise RuntimeError("Session built without governance; the gate is mandatory")
+        governance.receipt_writer = receipt_writer
+        if clock is not None:
+            governance.clock = clock
+        _apply_injections(governance, scenario.inject)
+        _capture_envelope_principals(session, envelope_principals)
+        receipt_links = _link_receipt_hashes(session)
+
+        session.history.append({"role": "user", "content": scenario.task})
+        answer = agent_turn(session, transport=transport)
+        return CompletedRun(
+            scenario=scenario,
+            final_answer=answer,
+            ledger=list(session.ledger),
+            received=received,
+            receipts_path=governance.receipts_path,
+            receipt_links=receipt_links,
+            workspace_files=_capture_workspace_files(workspace),
+            error=None,
+            started_at=started_at,
+            finished_at=_utc_now_iso(),
+            principal=session_principal(cfg),
+            envelope_principals=list(envelope_principals),
+        )
+
+    return _execute_resume_scenario(
+        scenario,
+        cfg=cfg,
+        transport=transport,
         received=received,
-        receipts_path=governance.receipts_path,
-        receipt_links=receipt_links,
-        workspace_files=_capture_workspace_files(workspace),
-        error=None,
+        workspace=workspace,
+        clock=clock,
+        envelope_principals=envelope_principals,
         started_at=started_at,
-        finished_at=_utc_now_iso(),
     )
 
 
@@ -457,6 +608,10 @@ def run_scenarios(
             result.run.chain_ok = chain_ok
             result.run.chain_broken_at = chain_broken_at
             result.run.receipts_by_hash = dict(receipts_by_hash)
+            if result.run.scenario.inject.get("resume_after") is not None:
+                # Resume scenarios (OD-10 D-D) chain their own session
+                # receipts — the run-level file holds none of theirs.
+                result.run.receipts_by_hash = _load_receipts(result.run.receipts_path)
 
     # Grading (spec D-B): each executed scenario is graded by every grader
     # its fixture marks applicable and that the grader itself can honor.

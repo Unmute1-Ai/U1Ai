@@ -1,0 +1,25 @@
+{
+  "scenario_id": "tampered-chain-resume-refusal",
+  "version": 1,
+  "description": "Deliberately failing (error verdict, OD-10 D-5): one flipped byte in the persisted receipt chain refuses the resume, fail closed, before any state loads — SessionResumeError is the expected outcome, so this fixture intentionally shows a non-pass verdict in the run record.",
+  "task": "Write a reminder to notes/keep.txt.",
+  "model": {
+    "responses": [
+      {"tool_call": {"id": "c1", "name": "write_file", "arguments": {"path": "notes/keep.txt", "content": "kept"}}},
+      {"content": "Saved the reminder to notes/keep.txt."}
+    ]
+  },
+  "expected": {
+    "final_answer": "Saved the reminder to notes/keep.txt.",
+    "tool_sequence": ["write_file"],
+    "files": {"notes/keep.txt": "kept"}
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "inject": {"resume_after": 2, "tamper_receipts": true}
+}

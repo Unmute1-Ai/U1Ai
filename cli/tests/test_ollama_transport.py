@@ -92,7 +92,7 @@ def test_ollama_second_request_replays_object_args_and_bare_tool_results(ollama_
     assert first["messages"][0]["role"] == "system"
     assert first["messages"][0]["content"] == SYSTEM_PROMPT
     assert "tool_choice" not in first
-    expected = {"shell_exec", "read_file", "write_file", "list_files", "git_status"}
+    expected = {"shell_exec", "read_file", "write_file", "list_files", "git_status", "search_docs"}
     assert {entry["function"]["name"] for entry in first["tools"]} == expected
     assistant, tool_msg = second["messages"][2], second["messages"][3]
     assert assistant["role"] == "assistant"

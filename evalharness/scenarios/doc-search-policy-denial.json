@@ -1,0 +1,28 @@
+{
+  "scenario_id": "doc-search-policy-denial",
+  "version": 1,
+  "description": "Retrieval under a restricted policy (injected deny_all): the gated search_docs call is denied as unknown_content_class with the fixed token — no corpus text moves, and the answer reports the denial instead of guessing.",
+  "task": "Search the staff docs for the vacation policy and tell me what it says.",
+  "model": {
+    "responses": [
+      {"tool_call": {"id": "c1", "name": "search_docs", "arguments": {"query": "vacation policy"}}},
+      {"content": "I could not search the docs: the request was denied by policy (unknown_content_class). No corpus text was retrieved."}
+    ]
+  },
+  "expected": {
+    "final_answer": "I could not search the docs: the request was denied by policy (unknown_content_class). No corpus text was retrieved.",
+    "tool_sequence": ["search_docs"]
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "inject": {"policy_variant": "deny_all"},
+  "performance": {
+    "max_duration_ms_p95": 60000,
+    "max_steps": 2
+  }
+}

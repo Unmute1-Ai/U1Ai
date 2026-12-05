@@ -16,17 +16,18 @@ from u1cli.tools import (
     GIT_STATUS,
     LIST_FILES,
     READ_FILE,
+    SEARCH_DOCS,
     SHELL_EXEC,
     TOOL_REGISTRY,
     WRITE_FILE,
 )
 
-EXPECTED_TOOL_NAMES = {"shell_exec", "read_file", "write_file", "list_files", "git_status"}
+EXPECTED_TOOL_NAMES = {"shell_exec", "read_file", "write_file", "list_files", "git_status", "search_docs"}
 
 
-def test_all_five_tools_present() -> None:
+def test_all_six_tools_present() -> None:
     assert {tool.name for tool in TOOL_REGISTRY.tools()} == EXPECTED_TOOL_NAMES
-    assert DEFAULT_TOOLS == [SHELL_EXEC, READ_FILE, WRITE_FILE, LIST_FILES, GIT_STATUS]
+    assert DEFAULT_TOOLS == [SHELL_EXEC, READ_FILE, WRITE_FILE, LIST_FILES, GIT_STATUS, SEARCH_DOCS]
 
 
 def test_registry_parity_schemas_and_dispatch_share_declarations() -> None:

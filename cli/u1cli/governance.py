@@ -24,7 +24,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from u1_companion.consent import ConsentService, ConsentToken
+from u1_companion.consent import ConsentToken
 from u1_companion.envelope import ContentClass, RouteEnvelope, Tier, canonical_json, sha256_hex
 from u1_companion.gate import (
     DECISION_DENY,
@@ -42,6 +42,7 @@ from u1_companion.receipts import (
     ReplayStore,
 )
 
+from u1cli.persistence import PersistedConsentService, ResumingReceiptWriter
 from u1cli.workspace import workspace_root
 
 # Every tool effect routes here: the runtime itself, a local executor.
@@ -51,7 +52,9 @@ GOVERNANCE_PROVIDER = "u1-runtime-local"
 
 # The tool-effect policy table is code, versioned by string (spec D1;
 # repo precedent: config YAML documents invariants, code embeds them).
-TOOL_POLICY_VERSION = "u1-runtime-tool-policy/v1"
+# OD-10 D-3 bumps v1 -> v2: the table gains the doc_search class. Receipts
+# name the version that decided them, so older runs stay interpretable.
+TOOL_POLICY_VERSION = "u1-runtime-tool-policy/v2"
 
 # The registered human approver behind the CLI's Approver seam. Their
 # grants can never exceed the external tier; the requester never chooses
@@ -72,6 +75,7 @@ TOOL_CONTENT_CLASSES: dict[str, ContentClass] = {
     "write_file": ContentClass.FILE_WRITE,
     "list_files": ContentClass.LIST_FILES,
     "git_status": ContentClass.GIT_STATUS,
+    "search_docs": ContentClass.DOC_SEARCH,
 }
 
 # Fixed denial token for any gate-side failure (spec D2). Never an
@@ -105,7 +109,7 @@ def replay_key(name: str, args: dict[str, Any]) -> str:
 def build_tool_policy() -> RoutingPolicy:
     """The code-embedded tool-effect policy — default deny (spec D1).
 
-    Only the five tool-action classes have routes; everything else
+    Only the six tool-action classes have routes; everything else
     (including the companion-domain classes) is unknown to this table and
     denied by construction. On the executable-route flag: RoutingPolicy
     has a single permission bit, ``external_allowed`` — a route absent or
@@ -132,35 +136,82 @@ def build_tool_policy() -> RoutingPolicy:
     )
 
 
+# Named policy variants (OD-10 D-C). Tenant configuration may NAME a
+# variant from this table — it can never supply policy data of its own, so
+# every variant stays hashable, reviewable code. An unknown name fails
+# closed rather than silently falling back to the default table.
+POLICY_VARIANT_DEFAULT = "default"
+
+
+def build_policy_variant(name: str | None = None) -> RoutingPolicy:
+    """The code-embedded policy for a named variant (fail closed on unknown).
+
+    A tenant config names a variant; it never defines one. Today the table
+    holds exactly the default tool policy; step-5 tenant classes would add
+    named variants here, each through review.
+    """
+    if name is None or name == POLICY_VARIANT_DEFAULT:
+        return build_tool_policy()
+    raise ValueError(f"unknown policy variant: {name!r} (tenant config names a variant, it never defines one)")
+
+
 class Governance:
     """Per-session gate collaborators: policy, consent, cost, receipts."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 — additive resume knobs are spec D-4/D-5
         self,
         cfg: dict[str, Any],
         *,
         principal: str,
         policy: RoutingPolicy | None = None,
+        approver_id: str | None = None,
         clock: Callable[[], float] = time.time,
         receipt_writer: ReceiptWriter | None = None,
+        session_id: str | None = None,
+        resume: bool = False,
     ) -> None:
         self.principal = principal
         self.clock = clock
-        self.policy = policy or build_tool_policy()
-        self.session_dir = Path(workspace_root(cfg)) / ".u1" / f"session-{uuid.uuid4().hex}"
+        # Tenant config (OD-10 D-C) may name a policy variant via cfg; the
+        # variant table is code, so an unknown name fails closed here. An
+        # explicitly injected policy (harness scenarios) always wins.
+        self.policy = policy or build_policy_variant(cfg.get("policy_variant"))
+        # The approver is a tenant knob: per-tenant audit trails name who
+        # can authorize this tenant's effects, without schema change.
+        self.approver_id = approver_id or str(cfg.get("approver_id", APPROVER_ID))
+        # OD-10 D-4: the session id is stable and resumable — a caller may
+        # name it (u1 --session <id>); otherwise it is minted as before.
+        self.session_id = session_id or uuid.uuid4().hex
+        self.session_dir = Path(workspace_root(cfg)) / ".u1" / f"session-{self.session_id}"
         self.session_dir.mkdir(parents=True, exist_ok=True)
         # OD-9 D-A: the eval harness injects one run-level writer so every
         # scenario in a run lands on a single hash-chained receipts file —
         # verify_chain on that file anchors the whole run. Default is the
-        # per-session writer, unchanged behavior.
-        self.receipt_writer = receipt_writer or ReceiptWriter(self.receipts_path)
-        self.consent = ConsentService(secrets.token_bytes(32))
-        self.consent.register_approver(APPROVER_ID, Tier.EXTERNAL)
+        # per-session writer, unchanged behavior; a resumed session gets a
+        # verify-on-open writer that continues the stored chain (D-5).
+        if receipt_writer is not None:
+            self.receipt_writer = receipt_writer
+        elif resume:
+            self.receipt_writer = ResumingReceiptWriter(self.receipts_path)
+        else:
+            self.receipt_writer = ReceiptWriter(self.receipts_path)
+        # Persisted nonces (D-5) resolve the OD-8 D4 limitation: a token
+        # consumed before a restart cannot be replayed after it. TTL
+        # semantics are unchanged. Every session-backed nonce store loads
+        # on open, so a fresh session in a reused directory honors its
+        # history too.
+        nonce_path = self.session_dir / "nonces.jsonl"
+        self.consent = PersistedConsentService(secrets.token_bytes(32), nonce_path)
+        self.consent.register_approver(self.approver_id, Tier.EXTERNAL)
         self.cost_ledger = CostLedger(self.policy)
         self.replay_store = ReplayStore(str(self.session_dir / "replay.json"))
         # The token minted for the most recent approved dangerous effect —
         # evidence of what the human approved, inspectable after the fact.
         self.last_token: ConsentToken | None = None
+        # The most recent envelope built in this session — the principal
+        # attribution evidence for tenant audits (OD-10 D-C), mirroring
+        # ``last_token``'s inspect-after-the-fact pattern.
+        self.last_envelope: RouteEnvelope | None = None
 
     @property
     def receipts_path(self) -> str:
@@ -178,7 +229,7 @@ class Governance:
         hash; the tool name rides in ``params``. An unmapped tool raises
         KeyError — fail closed at the envelope boundary (spec D2).
         """
-        return RouteEnvelope(
+        envelope = RouteEnvelope(
             request_id=uuid.uuid4().hex,
             principal=self.principal,
             content_class=TOOL_CONTENT_CLASSES[name],
@@ -186,6 +237,8 @@ class Governance:
             payload=dict(args),
             params={"tool": name},
         )
+        self.last_envelope = envelope
+        return envelope
 
     def evaluate_call(self, envelope: RouteEnvelope, *, consent_token: ConsentToken | None = None) -> GateDecision:
         """One pre-effect gate evaluation, receipted into the session chain.
@@ -208,7 +261,7 @@ class Governance:
         """The human said yes: mint a token bound to this exact envelope."""
         token = self.consent.issue(
             envelope_hash,
-            APPROVER_ID,
+            self.approver_id,
             ttl_seconds=CONSENT_TTL_SECONDS,
             now=self.clock(),
         )

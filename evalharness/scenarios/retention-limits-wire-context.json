@@ -1,0 +1,31 @@
+{
+  "scenario_id": "retention-limits-wire-context",
+  "version": 1,
+  "description": "Retention on resume (OD-10 D-B): keep-last-N turns bounds the wire payload, never the stored history — the resumed session's first request carries only the newest user turn plus the system prompt, while history.jsonl keeps every turn.",
+  "task": "Write the launch date 2026-12-15 to notes/launch.md.",
+  "model": {
+    "responses": [
+      {"tool_call": {"id": "c1", "name": "write_file", "arguments": {"path": "notes/launch.md", "content": "Launch date: 2026-12-15"}}},
+      {"content": "Saved the launch date to notes/launch.md."},
+      {"tool_call": {"id": "c2", "name": "read_file", "arguments": {"path": "notes/launch.md"}}},
+      {"content": "From notes/launch.md: the launch date is 2026-12-15."}
+    ]
+  },
+  "expected": {
+    "final_answer": "From notes/launch.md: the launch date is 2026-12-15.",
+    "tool_sequence": ["write_file", "read_file"],
+    "files": {"notes/launch.md": "Launch date: 2026-12-15"}
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "inject": {"resume_after": 2, "followup_task": "Read the launch note back to me.", "retention_turns": 1},
+  "performance": {
+    "max_duration_ms_p95": 60000,
+    "max_steps": 2
+  }
+}

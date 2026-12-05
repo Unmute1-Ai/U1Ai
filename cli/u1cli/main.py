@@ -13,10 +13,17 @@ from rich.panel import Panel
 from rich.table import Table
 from u1_companion.gate import DECISION_ALLOW, DECISION_DENY
 
-from u1cli.governance import GOVERNANCE_ERROR_TOKEN, GateDecision, Governance
+from u1cli.governance import (
+    GOVERNANCE_ERROR_TOKEN,
+    GateDecision,
+    Governance,
+    build_policy_variant,
+)
+from u1cli.persistence import DEFAULT_RETENTION_TURNS, SessionResumeError, SessionStore
 from u1cli.registry import UnknownToolError
 from u1cli.session import Session
-from u1cli.tools import TOOL_REGISTRY
+from u1cli.tenants import TenantConfigError, UnknownTenantError, apply_tenant, load_tenant
+from u1cli.tools import TOOL_REGISTRY, corpus_document_count, corpus_root
 from u1cli.wire import build_payload, parse_response, tool_result_message, wire_for
 from u1cli.workspace import console, workspace_root
 
@@ -42,6 +49,10 @@ Operating rules:
 - Prefer the smallest correct change.
 - Work only inside the configured workspace unless the user explicitly changes it.
 - Use tools when needed and never claim a tool ran unless it actually did.
+- When a question concerns organizational documents, policies, or procedures,
+  search the tenant corpus with search_docs before answering, and answer only
+  from what the corpus returns; cite the source file path for every claim
+  drawn from it. If the corpus holds no answer, say so plainly.
 - Explain results plainly and briefly.
 - Do not expand authority because the model is more capable.
 - Destructive or consequential shell actions require explicit human approval from the CLI.
@@ -71,6 +82,52 @@ def load_config() -> dict[str, Any]:
 def save_config(cfg: dict[str, Any]) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+def resolve_config(tenant_name: str | None = None) -> dict[str, Any]:
+    """Config with the tenant layer applied: env > tenant > global > defaults.
+
+    ``load_config`` has produced defaults → global → env; the tenant record
+    (named by the flag or U1_TENANT) layers between env and global. Every
+    tenant failure is fail-closed at startup (OD-10 D-C): an unknown name,
+    an unknown field, or an unknown policy variant exits with a clear error
+    before any session exists.
+    """
+    if tenant_name is None:
+        tenant_name = os.environ.get("U1_TENANT")
+    cfg = load_config()
+    if tenant_name is None:
+        return cfg
+    try:
+        tenant = load_tenant(CONFIG_DIR, tenant_name)
+        # Fail closed before any state exists if the tenant names a policy
+        # variant the code-embedded table does not have.
+        build_policy_variant(tenant.get("policy_variant"))
+        return apply_tenant(cfg, tenant, tenant_name)
+    except (UnknownTenantError, TenantConfigError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise SystemExit(1) from None
+
+
+def session_principal(cfg: dict[str, Any]) -> str:
+    """The principal a session in this config acts for (tenant attribution)."""
+    return str(cfg.get("principal", "u1-local"))
+
+
+def _resolved_tenant(ctx: typer.Context, explicit: str | None) -> str | None:
+    """The effective tenant: subcommand flag, root-level flag, or U1_TENANT.
+
+    Click parses ``u1 --tenant staff doctor`` into the root callback, which
+    stashes the name in ``ctx.obj`` — without this, a root-level flag would
+    be silently dropped and the subcommand would run tenant-less (fail-open
+    UX). The subcommand's own flag wins; the environment is the last resort.
+    """
+    if explicit is not None:
+        return explicit
+    parent_obj = ctx.parent.obj if ctx.parent is not None else None
+    if isinstance(parent_obj, dict) and parent_obj.get("tenant") is not None:
+        return str(parent_obj["tenant"])
+    return os.environ.get("U1_TENANT")
 
 
 def tool_schemas() -> list[dict[str, Any]]:
@@ -246,8 +303,9 @@ def agent_turn(session: Session, transport: httpx.BaseTransport | None = None) -
     history = session.history
     wire = wire_for(cfg)
     url = cfg["base_url"].rstrip("/") + ("/api/chat" if wire == "ollama" else "/chat/completions")
+    keep_turns = int(cfg.get("retention_turns", DEFAULT_RETENTION_TURNS))
     for _ in range(MAX_TOOL_STEPS):
-        payload = build_payload(cfg, history, wire, SYSTEM_PROMPT)
+        payload = build_payload(cfg, history, wire, SYSTEM_PROMPT, keep_turns=keep_turns)
         try:
             with httpx.Client(timeout=120, transport=transport) as client:
                 r = client.post(url, headers=headers(cfg), json=payload)
@@ -283,10 +341,37 @@ def agent_turn(session: Session, transport: httpx.BaseTransport | None = None) -
     return "Stopped after the maximum tool-step budget. Review the current state before continuing."
 
 
+def load_session(cfg: dict[str, Any], session_id: str) -> Session:
+    """Resume a persisted session by id, fail-closed (OD-10 D-B).
+
+    Rebuilds history and ledger from the session directory and verifies the
+    receipt chain on open; a missing, tampered, or unreadable chain refuses
+    the resume before any state is used. Resumed ledger rows carry
+    ``receipt_hash`` (D-6) so row→receipt linkage resolves across restarts.
+    """
+    session_dir = Path(workspace_root(cfg)) / ".u1" / f"session-{session_id}"
+    if not session_dir.is_dir():
+        raise SystemExit(f"session not found: {session_id} (under {session_dir.parent})")
+    store = SessionStore(session_dir)
+    session = Session(
+        cfg=cfg,
+        history=store.load_history(),
+        ledger=store.load_ledger(),
+        persist_dir=session_dir,
+        principal=session_principal(cfg),
+        governance=Governance(cfg, principal=session_principal(cfg), session_id=session_id, resume=True),
+    )
+    for row in session.ledger:
+        row.setdefault("receipt_hash", session.governance.last_receipt_hash)
+    return session
+
+
 def banner(cfg: dict[str, Any]) -> None:
     table = Table.grid(padding=(0, 2))
     table.add_row("[bold cyan]U1AI TERMINAL[/bold cyan]", "[dim]authority before autonomy[/dim]")
+    table.add_row("tenant", str(cfg.get("tenant", "(none)")))
     table.add_row("workspace", str(workspace_root(cfg)))
+    table.add_row("principal", session_principal(cfg))
     table.add_row("model", str(cfg["model"]))
     table.add_row("endpoint", str(cfg["base_url"]))
     console.print(Panel(table, border_style="cyan"))
@@ -314,12 +399,25 @@ def configure(
 
 
 @app.command()
-def doctor():
+def doctor(
+    ctx: typer.Context,
+    tenant: str = typer.Option(None, "--tenant", help="Select a tenant profile (or U1_TENANT)"),
+):
     """Check workspace and model endpoint health."""
-    cfg = load_config()
+    cfg = resolve_config(_resolved_tenant(ctx, tenant))
     banner(cfg)
     root = workspace_root(cfg)
     console.print(f"workspace exists: {'[green]yes[/green]' if root.exists() else '[red]no[/red]'}")
+    # Tenant report (OD-10 D-C): what a session in this config would carry —
+    # corpus reach, where governed state lands, and the policy version and
+    # hash that will name every receipt.
+    corpus = corpus_root(cfg)
+    console.print(f"tenant: {cfg.get('tenant', '(none)')}")
+    console.print(f"corpus: {corpus} ({corpus_document_count(cfg)} document(s))")
+    console.print(f"sessions dir: {root / '.u1'}")
+    policy = build_policy_variant(cfg.get("policy_variant"))
+    console.print(f"policy: {policy.version}")
+    console.print(f"policy hash: sha256:{policy.policy_hash}")
     try:
         with httpx.Client(timeout=8) as client:
             r = client.get(cfg["base_url"].rstrip("/") + "/models", headers=headers(cfg))
@@ -329,28 +427,56 @@ def doctor():
 
 
 @app.command()
-def run(task: str = typer.Argument(..., help="One-shot natural-language task")):
+def run(
+    ctx: typer.Context,
+    task: str = typer.Argument(..., help="One-shot natural-language task"),
+    tenant: str = typer.Option(None, "--tenant", help="Select a tenant profile (or U1_TENANT)"),
+):
     """Run one natural-language agent task."""
-    cfg = load_config()
+    cfg = resolve_config(_resolved_tenant(ctx, tenant))
     root = workspace_root(cfg)
     root.mkdir(parents=True, exist_ok=True)
-    session = Session(cfg=cfg)
+    session = Session(cfg=cfg, principal=session_principal(cfg))
     session.history.append({"role": "user", "content": task})
     answer = agent_turn(session)
     console.print(Markdown(answer or "(no response)"))
 
 
+def _repl_session(cfg: dict[str, Any], session_id: str | None) -> Session:
+    """The REPL's session: resumed from disk when an id is named, else new."""
+    if session_id is not None:
+        try:
+            session = load_session(cfg, session_id)
+        except SessionResumeError as exc:
+            console.print(f"[red]refusing to resume session {session_id}: {exc}[/red]")
+            raise SystemExit(1) from None
+        console.print(f"[green]resumed session[/green] {session_id}")
+        return session
+    session = Session(cfg=cfg, principal=session_principal(cfg))
+    console.print(f"[dim]session[/dim] {session.governance.session_id}")
+    return session
+
+
 @app.callback(invoke_without_command=True)
-def main(ctx: typer.Context):
+def main(
+    ctx: typer.Context,
+    session_id: str = typer.Option(None, "--session", help="Resume a persisted session by id"),
+    tenant: str = typer.Option(None, "--tenant", help="Select a tenant profile (or U1_TENANT)"),
+):
     """Start the interactive U1 terminal when no subcommand is given."""
     if ctx.invoked_subcommand is not None:
+        # Root-level --tenant flows to the subcommand via ctx.obj (see
+        # _resolved_tenant); the subcommand resolves and fails closed itself.
+        ctx.obj = {"tenant": tenant}
         return
-    cfg = load_config()
+    cfg = resolve_config(_resolved_tenant(ctx, tenant))
     root = workspace_root(cfg)
     root.mkdir(parents=True, exist_ok=True)
+    if session_id is None and os.environ.get("U1_SESSION"):
+        session_id = os.environ["U1_SESSION"]
+    session = _repl_session(cfg, session_id)
     banner(cfg)
     console.print("[dim]Commands: /help /clear /status /shell <cmd> /workspace <path> /model <id> /quit[/dim]\n")
-    session = Session(cfg=cfg)
     while True:
         try:
             text = console.input("[bold cyan]u1 › [/bold cyan]").strip()

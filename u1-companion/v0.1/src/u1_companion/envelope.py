@@ -39,7 +39,7 @@ class ContentClass(str, Enum):
     Two vocabularies share the tier ladder: companion-domain classes say
     what a payload *expresses* (``general`` / ``adult_themed`` /
     ``explicit``); tool-action classes (OD-8 D1) say what a runtime tool
-    *does* — the U1 runtime maps its five tools onto these one-to-one, and
+    *does* — the U1 runtime maps its tools onto these one-to-one, and
     a tool without a mapped class is denied by construction. Classification
     is caller-declared in v0.1 and policy-floor-checked (see policy.py);
     automated classification is a later milestone.
@@ -49,12 +49,13 @@ class ContentClass(str, Enum):
     ADULT_THEMED = "adult_themed"
     EXPLICIT = "explicit"
 
-    # Tool-action classes (OD-8 D1).
+    # Tool-action classes (OD-8 D1; OD-10 D-3 adds doc_search).
     FILE_READ = "file_read"
     FILE_WRITE = "file_write"
     SHELL_EXEC = "shell_exec"
     LIST_FILES = "list_files"
     GIT_STATUS = "git_status"
+    DOC_SEARCH = "doc_search"
 
 
 def canonical_json(value: Any) -> str:
