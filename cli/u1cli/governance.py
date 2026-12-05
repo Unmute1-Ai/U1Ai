@@ -51,7 +51,9 @@ GOVERNANCE_PROVIDER = "u1-runtime-local"
 
 # The tool-effect policy table is code, versioned by string (spec D1;
 # repo precedent: config YAML documents invariants, code embeds them).
-TOOL_POLICY_VERSION = "u1-runtime-tool-policy/v1"
+# OD-10 D-3 bumps v1 -> v2: the table gains the doc_search class. Receipts
+# name the version that decided them, so older runs stay interpretable.
+TOOL_POLICY_VERSION = "u1-runtime-tool-policy/v2"
 
 # The registered human approver behind the CLI's Approver seam. Their
 # grants can never exceed the external tier; the requester never chooses
@@ -72,6 +74,7 @@ TOOL_CONTENT_CLASSES: dict[str, ContentClass] = {
     "write_file": ContentClass.FILE_WRITE,
     "list_files": ContentClass.LIST_FILES,
     "git_status": ContentClass.GIT_STATUS,
+    "search_docs": ContentClass.DOC_SEARCH,
 }
 
 # Fixed denial token for any gate-side failure (spec D2). Never an
@@ -105,7 +108,7 @@ def replay_key(name: str, args: dict[str, Any]) -> str:
 def build_tool_policy() -> RoutingPolicy:
     """The code-embedded tool-effect policy — default deny (spec D1).
 
-    Only the five tool-action classes have routes; everything else
+    Only the six tool-action classes have routes; everything else
     (including the companion-domain classes) is unknown to this table and
     denied by construction. On the executable-route flag: RoutingPolicy
     has a single permission bit, ``external_allowed`` — a route absent or

@@ -64,7 +64,7 @@ def test_request_payloads_carry_system_prompt_tools_and_growing_history(
     assert first["messages"][0]["content"] == SYSTEM_PROMPT
     assert first["messages"][1] == {"role": "user", "content": "what is here?"}
     schema_names = {entry["function"]["name"] for entry in first["tools"]}
-    assert schema_names == {"shell_exec", "read_file", "write_file", "list_files", "git_status"}
+    assert schema_names == {"shell_exec", "read_file", "write_file", "list_files", "git_status", "search_docs"}
     # The second request replays the assistant tool call and the tool result.
     assert second["messages"][2]["role"] == "assistant"
     assert second["messages"][2]["tool_calls"][0]["id"] == "c1"
