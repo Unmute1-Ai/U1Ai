@@ -12,8 +12,10 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+import u1_companion.gate as gate_module
+from u1_companion.envelope import Tier
 from u1_companion.gate import CostLedger
-from u1_companion.policy import RoutingPolicy
+from u1_companion.policy import ClassRoute, RoutingPolicy
 from u1_companion.receipts import verify_chain
 
 import u1cli.main as main_module
@@ -313,3 +315,130 @@ def test_replay_denials_are_receipted_and_chained(session, monkeypatch):
     # (gate re-evaluated) — the replay denial is ledgered, not receipted,
     # because the store refusal is not a gate decision.
     assert [b["decision"] for b in bodies] == ["ALLOW", "ALLOW"]
+
+
+# --- D-D: deny paths, consent, fail-closed (spec art_VB7szom0) ---
+#
+# The remaining gate checks reachable from the five tools: egress and the
+# consent family. Consent-required classes are a gate-module table; tests
+# patch it to a tool class to reach those paths offline (no class the CLI
+# maps is consent-gated in v1 policy).
+
+
+def _consent_gated_read(monkeypatch):
+    """Make ``file_read`` a consent-required class for the gate's check 5."""
+    monkeypatch.setattr(gate_module, "CONSENT_REQUIRED_CLASSES", frozenset({"file_read"}))
+
+
+def test_egress_blocked_route_denies_pre_effect(session, monkeypatch):
+    # A class whose route forbids egress is denied at check 4, before the
+    # approver is consulted and before anything executes.
+    session.governance.policy = RoutingPolicy(
+        version="test-no-egress/v1",
+        routes=(ClassRoute(content_class="file_read", external_allowed=False, floor_tier=Tier.LOCAL),),
+        session_budget_units=10,
+    )
+    stub = _StubRegistry()
+    monkeypatch.setattr(main_module, "TOOL_REGISTRY", stub)
+
+    result = execute_tool(session, "read_file", {"path": "a.txt"})
+
+    assert result == "DENIED by policy: egress_blocked_local_only"
+    assert stub.executed == []
+    (record,) = session.ledger
+    assert record["gate_decision"] == "DENY"
+    assert record["gate_reason"] == "egress_blocked_local_only"
+    ok, _ = verify_chain(session.governance.receipts_path)
+    assert ok
+    assert _bodies(session)[-1]["reason"] == "egress_blocked_local_only"
+
+
+def test_consent_required_class_denies_without_token(session, monkeypatch):
+    # A consent-gated class with no token is denied at check 5 — the human
+    # is never bothered for a call the gate refuses deterministically.
+    _consent_gated_read(monkeypatch)
+    stub = _StubRegistry()
+    monkeypatch.setattr(main_module, "TOOL_REGISTRY", stub)
+
+    def _boom(action: str) -> bool:
+        raise AssertionError("consent denial must never consult the approver")
+
+    session.approver = _boom
+    result = execute_tool(session, "read_file", {"path": "a.txt"})
+
+    assert result == "DENIED by policy: consent_required"
+    assert stub.executed == []
+    (record,) = session.ledger
+    assert record["gate_decision"] == "DENY"
+    assert record["gate_reason"] == "consent_required"
+    ok, _ = verify_chain(session.governance.receipts_path)
+    assert ok
+
+
+def test_consent_token_bound_to_wrong_envelope_denies(session, monkeypatch):
+    # A token minted for one envelope cannot authorize another: the gate
+    # denies with the consent service's fixed envelope-mismatch token.
+    _consent_gated_read(monkeypatch)
+    gov = session.governance
+    envelope = gov.build_envelope("read_file", {"path": "a.txt"})
+    token = gov.issue_consent("0" * 64)  # bound to a different envelope hash
+
+    decision = gov.evaluate_call(envelope, consent_token=token)
+
+    assert not decision.allowed
+    assert decision.reason == "consent_envelope_mismatch"
+    # The mismatch denial never burned the token's nonce.
+    assert gov.consent._used_nonces == set()
+
+
+def test_expired_consent_token_denies_with_injectable_clock(session, monkeypatch):
+    # All time-sensitive paths take injectable now= (spec D-D): the token
+    # is valid when minted and expired when re-evaluated.
+    _consent_gated_read(monkeypatch)
+    gov = session.governance
+    envelope = gov.build_envelope("read_file", {"path": "a.txt"})
+
+    def _mint_time() -> float:
+        return 1_000_000.0
+
+    gov.clock = _mint_time
+    token = gov.issue_consent(envelope.envelope_hash)
+
+    def _after_ttl() -> float:
+        return 1_000_000.0 + 301.0  # TTL is 300 s (governance.CONSENT_TTL_SECONDS)
+
+    gov.clock = _after_ttl
+    decision = gov.evaluate_call(envelope, consent_token=token)
+
+    assert not decision.allowed
+    assert decision.reason == "consent_expired"
+    assert gov.consent._used_nonces == set()
+
+
+def test_consent_flow_issue_burn_replay_refused(session, monkeypatch):
+    # Issue → the ALLOW evaluation burns the nonce → replaying the burned
+    # nonce is refused with the consent service's fixed token.
+    _consent_gated_read(monkeypatch)
+    gov = session.governance
+    envelope = gov.build_envelope("read_file", {"path": "a.txt"})
+    token = gov.issue_consent(envelope.envelope_hash)
+
+    decision = gov.evaluate_call(envelope, consent_token=token)
+
+    assert decision.allowed
+    assert gov.consent._used_nonces == {token.nonce}
+    ok, reason = gov.consent.consume(token)
+    assert not ok
+    assert reason == "consent_nonce_already_used"
+
+
+def test_invalid_envelope_denied_with_fixed_token(session):
+    # The shape check completes the fixed denial vocabulary: anything the
+    # gate cannot read as an envelope is denied, never interpreted.
+    decision = session.governance.evaluate_call("not an envelope")  # type: ignore[arg-purpose]
+
+    assert not decision.allowed
+    assert decision.reason == "invalid_envelope"
+    ok, _ = verify_chain(session.governance.receipts_path)
+    assert ok
+    assert _bodies(session)[-1]["reason"] == "invalid_envelope"
