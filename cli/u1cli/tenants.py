@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,58 @@ def tenant_config_path(config_dir: Path, name: str) -> Path:
     return config_dir / "tenants" / f"{name}.json"
 
 
+# ``tenant init`` refuses anything outside this shape at the source: a
+# scaffolded name becomes a filename, a --tenant flag value, and a shell
+# argument, so the whitelist is deliberately stricter than load_tenant's
+# path fence (which stays the authority for hand-written profiles). Any
+# profile init writes therefore always loads.
+TENANT_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def tenant_name_problem(name: str) -> str | None:
+    """Why ``tenant init`` must refuse this name, or None when it is safe."""
+    if not name or not TENANT_NAME_PATTERN.fullmatch(name):
+        return f"invalid tenant name: {name!r} (use letters, digits, '-', '_'; must start with a letter or digit)"
+    return None
+
+
+def validate_tenant_profile(data: Any, source: str) -> None:
+    """The field checks every profile must pass (shared by load and init)."""
+    if not isinstance(data, dict):
+        raise TenantConfigError(f"tenant profile {source} must be a JSON object")
+    unknown = sorted(set(data) - TENANT_FIELDS)
+    if unknown:
+        raise TenantConfigError(f"unknown tenant fields in {source} (rejected, not ignored): {', '.join(unknown)}")
+    for field in _STRING_FIELDS:
+        if field in data and not isinstance(data[field], str):
+            raise TenantConfigError(f"tenant field {field!r} must be a string")
+    if "retention_n" in data and (
+        not isinstance(data["retention_n"], int) or isinstance(data["retention_n"], bool) or data["retention_n"] < 1
+    ):
+        raise TenantConfigError("tenant field 'retention_n' must be a positive integer")
+
+
+def default_tenant_profile(*, base_url: str, model: str, workspace: str, retention_n: int) -> dict[str, Any]:
+    """Staff-derived defaults for a scaffolded profile — all nine fields.
+
+    The three fields the built-in staff tenant defines come from it; the
+    rest mirror the CLI's global defaults so an unflagged ``tenant init``
+    produces a profile that behaves like the ambient config.
+    """
+    staff = BUILTIN_TENANTS["staff"]
+    return {
+        "workspace_root": workspace,
+        "corpus_root": staff["corpus_root"],
+        "base_url": base_url,
+        "model": model,
+        "api_key_env": "U1_API_KEY",
+        "principal": staff["principal"],
+        "approver_id": staff["principal"],
+        "policy_variant": staff["policy_variant"],
+        "retention_n": retention_n,
+    }
+
+
 # The staff tenant ships as the default named tenant (spec D-C): out of the
 # box, ``u1 --tenant staff`` grounds on ``corpus/staff`` and attributes every
 # envelope and receipt to the staff principal — no profile file required. A
@@ -111,18 +164,7 @@ def load_tenant(config_dir: Path, name: str) -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise TenantConfigError(f"cannot read tenant profile {path}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise TenantConfigError(f"tenant profile {path} must be a JSON object")
-    unknown = sorted(set(data) - TENANT_FIELDS)
-    if unknown:
-        raise TenantConfigError(f"unknown tenant fields in {path} (rejected, not ignored): {', '.join(unknown)}")
-    for field in _STRING_FIELDS:
-        if field in data and not isinstance(data[field], str):
-            raise TenantConfigError(f"tenant field {field!r} must be a string")
-    if "retention_n" in data and (
-        not isinstance(data["retention_n"], int) or isinstance(data["retention_n"], bool) or data["retention_n"] < 1
-    ):
-        raise TenantConfigError("tenant field 'retention_n' must be a positive integer")
+    validate_tenant_profile(data, str(path))
     return data
 
 

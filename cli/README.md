@@ -58,6 +58,38 @@ export U1_MODEL=your-model-id
 export U1_WORKSPACE=$PWD
 ```
 
+### Tenants
+
+A tenant profile names the workspace, corpus, endpoint, principal, and
+policy variant a session uses. Selection order: the subcommand `--tenant`
+flag, the root-level `--tenant` flag, then the `U1_TENANT` environment
+variable. With no tenant selected, sessions run unattributed. The
+built-in `staff` tenant ships by default (`u1 --tenant staff doctor`),
+and a profile file of the same name overrides it.
+
+Profiles live at `~/.config/u1/tenants/<name>.json` (respecting
+`XDG_CONFIG_HOME`). Scaffold one without hand-editing JSON:
+
+```bash
+u1 tenant list                                    # what is configured now (read-only)
+u1 tenant init pilot-a \
+  --principal pilot-a \
+  --workspace-root /home/pilot-a/u1-workspace \
+  --corpus-root corpus/pilot-a
+u1 doctor --tenant pilot-a --strict               # onboarding gate: exits non-zero on an empty corpus
+```
+
+`tenant init` writes all nine profile fields (flags or staff-derived
+defaults), validates the name and policy variant fail-closed, and refuses
+to overwrite an existing profile without `--force`. Tenancy is
+configuration and receipt attribution — not an authentication or
+infrastructure-isolation boundary.
+
+Corpus seeding: `search_docs` reads plain `.md`/`.txt` files under the
+tenant's `corpus_root` — a hard 300-file cap, deterministic keyword
+scoring, no index. PDFs and Google Docs need manual conversion before
+seeding.
+
 ### Wire formats
 
 The same loop speaks two wire formats, selected by the `api` key in
@@ -118,9 +150,11 @@ procedure; a run that was not executed is not evidence.
 ## Commands
 
 ```bash
-u1                         # interactive agent shell
+u1                          # interactive agent shell
 u1 run "inspect this repo" # one-shot task
-u1 doctor                  # endpoint/workspace health check
+u1 doctor [--strict]       # endpoint/workspace health check (--strict gates on a non-empty corpus)
+u1 tenant list             # configured tenants (read-only)
+u1 tenant init <name> ...  # scaffold a tenant profile
 u1 configure ...           # persist settings
 ```
 
@@ -138,12 +172,18 @@ Inside the interactive terminal:
 
 ## Tool boundary
 
-The first build exposes five tools to the model:
+The runtime exposes six tools to the model:
 
 - `list_files`
 - `read_file`
 - `write_file`
 - `git_status`
 - `shell_exec`
+- `search_docs` — keyword search over the tenant corpus (plain `.md`/`.txt`
+  files). Governed as the `DOC_SEARCH` content class through the U1Si-Q
+  gate and read-only: nothing it does mutates state. Results come back
+  ranked, each with a snippet and the source file path, which the system
+  prompt requires citing for every claim drawn from the corpus; when the
+  corpus holds no answer, the agent says so instead of guessing.
 
 File access is confined to the configured workspace. Known destructive shell patterns require explicit approval before execution. This is the first CLI enforcement layer; future U1 Sentinel integration should replace the lightweight local classifier with signed action envelopes, nonce/expiry binding, distinct approval where required, and tamper-evident receipts.

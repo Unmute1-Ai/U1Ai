@@ -22,7 +22,17 @@ from u1cli.governance import (
 from u1cli.persistence import DEFAULT_RETENTION_TURNS, SessionResumeError, SessionStore
 from u1cli.registry import UnknownToolError
 from u1cli.session import Session
-from u1cli.tenants import TenantConfigError, UnknownTenantError, apply_tenant, load_tenant
+from u1cli.tenants import (
+    BUILTIN_TENANTS,
+    TenantConfigError,
+    UnknownTenantError,
+    apply_tenant,
+    default_tenant_profile,
+    load_tenant,
+    tenant_config_path,
+    tenant_name_problem,
+    validate_tenant_profile,
+)
 from u1cli.tools import TOOL_REGISTRY, corpus_document_count, corpus_root
 from u1cli.wire import build_payload, parse_response, tool_result_message, wire_for
 from u1cli.workspace import console, workspace_root
@@ -398,10 +408,124 @@ def configure(
     console.print(f"[green]Saved[/green] {CONFIG_FILE}")
 
 
+def _tenant_table_row(config_dir: Path, name: str) -> dict[str, str]:
+    """One read-only list row: effective record plus where it came from.
+
+    An unreadable profile is surfaced in the row, not swallowed — the
+    operator needs the failure to fix the file.
+    """
+    builtin = name in BUILTIN_TENANTS
+    path = tenant_config_path(config_dir, name)
+    if not path.exists():
+        record = dict(BUILTIN_TENANTS[name])
+        source = "built-in"
+    else:
+        try:
+            record = load_tenant(config_dir, name)
+        except TenantConfigError as exc:
+            return {
+                "tenant": name,
+                "principal": "-",
+                "corpus_root": "-",
+                "policy_variant": "-",
+                "source": f"profile (INVALID: {exc})",
+            }
+        source = "built-in + profile override" if builtin else "profile"
+    return {
+        "tenant": name,
+        "principal": str(record.get("principal", "(global default)")),
+        "corpus_root": str(record.get("corpus_root", "(global default)")),
+        "policy_variant": str(record.get("policy_variant", "(global default)")),
+        "source": source,
+    }
+
+
+tenant_app = typer.Typer(help="Manage tenant profiles (read-only list, fail-closed init)")
+app.add_typer(tenant_app, name="tenant")
+
+
+@tenant_app.command("list")
+def tenant_list() -> None:
+    """List built-in tenants and profile-configured overrides. Read-only."""
+    names = sorted(set(BUILTIN_TENANTS) | {p.stem for p in (CONFIG_DIR / "tenants").glob("*.json")})
+    table = Table(box=None)
+    for column in ("tenant", "principal", "corpus_root", "policy_variant", "source"):
+        table.add_column(column)
+    for name in names:
+        row = _tenant_table_row(CONFIG_DIR, name)
+        style = "cyan" if row["source"].startswith("built-in") else ""
+        table.add_row(*row.values(), style=style)
+    console.print(table)
+
+
+@tenant_app.command("init")
+def tenant_init(  # noqa: PLR0913,PLR0917 — the nine profile fields ARE the spec'd flag surface
+    name: str = typer.Argument(..., help="Tenant name (letters, digits, '-', '_')"),
+    principal: str | None = typer.Option(None, "--principal", help="Principal every session attributes to"),
+    corpus: str | None = typer.Option(None, "--corpus-root", help="Corpus root, workspace-relative"),
+    workspace: str | None = typer.Option(None, "--workspace-root", help="Absolute workspace root (always pin it)"),
+    model: str | None = typer.Option(None, "--model", help="Model / agent ID"),
+    base_url: str | None = typer.Option(None, "--base-url", help="OpenAI-compatible base URL, ending in /v1"),
+    api_key_env: str | None = typer.Option(None, "--api-key-env", help="Env var holding the model API key"),
+    policy_variant: str | None = typer.Option(None, "--policy-variant", help="Named policy variant (default)"),
+    approver: str | None = typer.Option(None, "--approver-id", help="Approver id recorded on consent grants"),
+    retention: int | None = typer.Option(None, "--retention-n", help="Conversation turns retained per request"),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing profile"),
+):
+    """Scaffold a tenant profile — non-interactive, fail-closed."""
+    problem = tenant_name_problem(name)
+    if problem is not None:
+        console.print(f"[red]{problem}[/red]")
+        raise SystemExit(1)
+    path = tenant_config_path(CONFIG_DIR, name)
+    if path.exists() and not force:
+        console.print(f"[red]refusing to overwrite existing tenant profile {path} (use --force)[/red]")
+        raise SystemExit(1)
+    profile = default_tenant_profile(
+        base_url=base_url if base_url is not None else str(DEFAULTS["base_url"]),
+        model=model if model is not None else str(DEFAULTS["model"]),
+        workspace=workspace if workspace is not None else str(Path.cwd()),
+        retention_n=retention if retention is not None else DEFAULT_RETENTION_TURNS,
+    )
+    for field, value in (
+        ("principal", principal),
+        ("corpus_root", corpus),
+        ("workspace_root", workspace),
+        ("base_url", base_url),
+        ("model", model),
+        ("api_key_env", api_key_env),
+        ("approver_id", approver),
+        ("policy_variant", policy_variant),
+        ("retention_n", retention),
+    ):
+        if value is not None:
+            profile[field] = value
+    try:
+        # The same field checks loading applies, then the same policy-variant
+        # check resolve_config applies: a profile init writes cannot fail to
+        # load or to resolve.
+        validate_tenant_profile(profile, str(path))
+        build_policy_variant(profile["policy_variant"])
+    except (TenantConfigError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise SystemExit(1) from None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
+    console.print(f"[green]Tenant profile written:[/green] {path}")
+    corpus_target = profile["workspace_root"].rstrip("/") + "/" + profile["corpus_root"]
+    console.print(
+        "Next steps:\n"
+        f"  1. Seed the corpus: copy .md or .txt files into {corpus_target} (300-file cap)\n"
+        f"  2. Acceptance check: u1 doctor --tenant {name} --strict\n"
+        f'  3. First session: u1 run --tenant {name} "your question"'
+    )
+
+
 @app.command()
 def doctor(
     ctx: typer.Context,
     tenant: str = typer.Option(None, "--tenant", help="Select a tenant profile (or U1_TENANT)"),
+    strict: bool = typer.Option(False, "--strict", help="Exit non-zero when the corpus root is empty or missing"),
 ):
     """Check workspace and model endpoint health."""
     cfg = resolve_config(_resolved_tenant(ctx, tenant))
@@ -412,8 +536,17 @@ def doctor(
     # corpus reach, where governed state lands, and the policy version and
     # hash that will name every receipt.
     corpus = corpus_root(cfg)
+    count = corpus_document_count(cfg)
     console.print(f"tenant: {cfg.get('tenant', '(none)')}")
-    console.print(f"corpus: {corpus} ({corpus_document_count(cfg)} document(s))")
+    console.print(f"corpus: {corpus} ({count} document(s))")
+    if count == 0:
+        # OD-14 D-A: an empty corpus means search_docs can never ground an
+        # answer — always say so; --strict makes it the onboarding gate.
+        message = f"corpus root is empty or missing: {corpus} — search_docs has nothing to retrieve"
+        if strict:
+            console.print(f"[red]{message}[/red]")
+            raise SystemExit(1)
+        console.print(f"[yellow]warning: {message}[/yellow]")
     console.print(f"sessions dir: {root / '.u1'}")
     policy = build_policy_variant(cfg.get("policy_variant"))
     console.print(f"policy: {policy.version}")
