@@ -81,3 +81,36 @@ Run the CLI tests from this directory:
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+
+## Universal harness foundation (U1-AHC 1.0)
+
+The universal harness is being built as a provider-independent control plane.
+Provider adapters translate between vendor APIs and the canonical types in
+`u1cli.contract`; provider-specific message formats must not own user identity,
+profile, memory, permissions, or authority.
+
+Current foundation:
+
+- `u1cli.contract`: canonical messages, tool specifications, tool calls,
+  turn requests/results, adapter protocol, and explicit provider registry.
+- `u1cli.state_store`: local SQLite profile and memory storage shared across
+  providers, plus a hash-chained local event history.
+- `tests/test_universal_contract.py`: contract validation, profile persistence,
+  principal scoping, and event-chain tamper detection.
+
+Important boundaries:
+
+- This state-store foundation is not yet wired into the interactive CLI or
+  provider adapters.
+- The current executable CLI still supports OpenAI Responses and an
+  OpenAI-compatible Chat Completions endpoint; native Claude and Gemini
+  adapters are not implemented yet.
+- The local event chain is tamper-evident, not signed, and is not an
+  authorization credential or a Glass Box receipt.
+- SQLite data is local and file permissions are restricted where supported;
+  database encryption at rest and cross-device synchronization are not
+  implemented.
+- No model can grant itself permissions. The U1Si-Q/Sentinel authority gate
+  remains a required separate integration before consequential tools can be
+  treated as governed execution.
