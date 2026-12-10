@@ -31,6 +31,10 @@ The v0.1 provider adapter layer ([u1-companion/v0.1](u1-companion/v0.1/)) is pre
 
 Every adapter in this build is a stub or deterministic mock — no live vendor integration exists, and the essential text-first path runs with zero external providers configured.
 
+## U1 CLI tenants
+
+The terminal agent ([cli/](cli/)) scopes sessions by tenant: the built-in `staff` tenant is the default (`u1 --tenant staff`), profiles live at `~/.config/u1/tenants/<name>.json`, and the `--tenant` flag or `U1_TENANT` environment variable selects one. `u1 tenant init` scaffolds a profile fail-closed, and `u1 doctor --strict` gates onboarding on a non-empty corpus — see the [U1 CLI README](cli/README.md). Tenancy is configuration and receipt attribution, not an authentication or isolation boundary.
+
 ## Design principle
 
 > Model capability can change. Principal authority does not.
