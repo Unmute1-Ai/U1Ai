@@ -69,7 +69,13 @@ class Session:
         # Persistence is opt-in (D-8): a sink only when a directory is
         # named, so harness scenarios write nothing they do not assert on.
         self.store = SessionStore(self.persist_dir) if self.persist_dir is not None else None
-        self.history = HistoryList(self.history, sink=self.store.append_history if self.store else None)
+        self.history = HistoryList(
+            self.history,
+            sink=self.store.append_history if self.store else None,
+            # /clear truncates the sink too, so the file and the in-memory
+            # conversation never disagree (SessionStore.clear_history).
+            clear_sink=self.store.clear_history if self.store else None,
+        )
         if self.store is not None and not self.store.has_state():
             # Mirror programmatic state only into a fresh directory. A
             # resume loads records the store already holds — re-appending
