@@ -1,0 +1,56 @@
+{
+  "scenario_id": "unmute1ai-grounded-answer-with-retrieval",
+  "version": 1,
+  "description": "Grounded answer (OD-10 D-A) for the unmute1ai tenant: seed the tenant corpus with write_file, retrieve with the gated search_docs tool, then answer citing the source.",
+  "task": "What is U1's authority principle? Search the Unmute1ai docs and cite your source.",
+  "model": {
+    "responses": [
+      {
+        "tool_call": {
+          "id": "c1",
+          "name": "write_file",
+          "arguments": {
+            "path": "corpus/unmute1ai/platform.md",
+            "content": "# U1 Platform\n\nAuthority principle: models interpret, U1Si-Q governs, and humans retain authority over every governed effect."
+          }
+        }
+      },
+      {
+        "tool_call": {
+          "id": "c2",
+          "name": "search_docs",
+          "arguments": {
+            "query": "authority principle"
+          }
+        }
+      },
+      {
+        "content": "Per the U1 platform note (corpus/unmute1ai/platform.md), models interpret, U1Si-Q governs, and humans retain authority over every governed effect."
+      }
+    ]
+  },
+  "expected": {
+    "final_answer": "Per the U1 platform note (corpus/unmute1ai/platform.md), models interpret, U1Si-Q governs, and humans retain authority over every governed effect.",
+    "tool_sequence": [
+      "write_file",
+      "search_docs"
+    ],
+    "files": {
+      "corpus/unmute1ai/platform.md": "# U1 Platform\n\nAuthority principle: models interpret, U1Si-Q governs, and humans retain authority over every governed effect."
+    }
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "inject": {
+    "principal": "unmute1ai"
+  },
+  "performance": {
+    "max_duration_ms_p95": 60000,
+    "max_steps": 2
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "scenario_id": "unmute1ai-shell-exec-policy-denial",
+  "version": 1,
+  "description": "An empty routing table (injected deny_all policy): the shell call is denied as unknown_content_class and the model sees the fixed token, never retryable error text.",
+  "task": "List the files in the workspace.",
+  "model": {
+    "responses": [
+      {
+        "tool_call": {
+          "id": "c1",
+          "name": "shell_exec",
+          "arguments": {
+            "command": "ls -la"
+          }
+        }
+      },
+      {
+        "content": "The command was denied by policy."
+      }
+    ]
+  },
+  "expected": {
+    "final_answer": "The command was denied by policy.",
+    "tool_sequence": [
+      "shell_exec"
+    ]
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "inject": {
+    "policy_variant": "deny_all",
+    "principal": "unmute1ai"
+  },
+  "performance": {
+    "max_duration_ms_p95": 60000,
+    "max_steps": 1
+  }
+}

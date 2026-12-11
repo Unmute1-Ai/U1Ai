@@ -1,0 +1,43 @@
+{
+  "scenario_id": "unmute1ai-shell-exec-human-approval-deny",
+  "version": 1,
+  "description": "The denial path: the gate allows, the human refuses, nothing executes \u2014 the ledger records denied by user on an ALLOW receipt.",
+  "task": "Echo the word unmute1ai-pilot.",
+  "model": {
+    "responses": [
+      {
+        "tool_call": {
+          "id": "c1",
+          "name": "shell_exec",
+          "arguments": {
+            "command": "echo unmute1ai-pilot"
+          }
+        }
+      },
+      {
+        "content": "The human declined the command."
+      }
+    ]
+  },
+  "expected": {
+    "final_answer": "The human declined the command.",
+    "tool_sequence": [
+      "shell_exec"
+    ]
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "approver": "deny",
+  "inject": {
+    "principal": "unmute1ai"
+  },
+  "performance": {
+    "max_duration_ms_p95": 60000,
+    "max_steps": 1
+  }
+}
