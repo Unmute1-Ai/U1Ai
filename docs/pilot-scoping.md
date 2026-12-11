@@ -70,15 +70,15 @@ Expect: banner showing tenant `pilot-tenant` and its principal, `workspace exist
 u1 --tenant pilot-tenant run "What does our document X say about Y?"
 ```
 
-Expect: a `tool search_docs` line, then a grounded answer citing the retrieved documents — or an explicit statement that the corpus does not contain an answer. Both are correct behavior; a confident answer with no citation is not.
+`u1 run` is one-shot: each invocation starts a fresh session, answers the single task, and exits — it cannot resume (`run` has no `--session`). For a continuing conversation use the interactive REPL (plain `u1 --tenant pilot-tenant`). Expect: a `tool search_docs` line, then a grounded answer citing the retrieved documents — or an explicit statement that the corpus does not contain an answer. Both are correct behavior; a confident answer with no citation is not.
 
-**Step 5 — Session resume with receipts.** Resume the session and confirm the receipt chain verifies on open:
+**Step 5 — Session resume with receipts.** Live sessions persist their conversation history, ledger, and receipts under the workspace's `.u1/session-<id>/` directory. To continue a session, resume it from the root-level REPL — `run` has no `--session`:
 
 ```bash
-u1 --tenant pilot-tenant run --session <session-id> "Follow-up question about the same document"
+u1 --tenant pilot-tenant --session <session-id>
 ```
 
-If resume is refused, treat it as a governance signal, not a bug to work around — it means the persisted receipt chain did not verify.
+The REPL restores the prior conversation and verifies the receipt chain on open. If resume is refused, treat it as a governance signal, not a bug to work around — it means the persisted receipt chain did not verify.
 
 **Step 6 — First harness run.** Run the eval harness against the tenant's scenario directory (versioned JSON fixtures built for this tenant, derived from the 17 shipped fixtures in `evalharness/scenarios/`; exclude the 2 deliberate non-pass fixtures from the tenant pass-rate denominator — see Section 4):
 

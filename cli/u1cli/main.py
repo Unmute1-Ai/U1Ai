@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from u1cli.registry import UnknownToolError
 from u1cli.session import Session
 from u1cli.tenants import (
     BUILTIN_TENANTS,
+    RESOLVED_ENV_FIELD,
     TenantConfigError,
     UnknownTenantError,
     apply_tenant,
@@ -72,6 +74,7 @@ Operating rules:
 
 def load_config() -> dict[str, Any]:
     cfg = dict(DEFAULTS)
+    cfg[RESOLVED_ENV_FIELD] = {}
     if CONFIG_FILE.exists():
         try:
             cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
@@ -82,6 +85,9 @@ def load_config() -> dict[str, Any]:
         cfg["base_url"] = os.environ["U1_BASE_URL"]
     if os.environ.get("U1_API_KEY"):
         cfg["api_key"] = os.environ["U1_API_KEY"]
+        # Provenance (OD-16 D-A): this value was resolved from the
+        # environment, so it must never be written back to plaintext config.
+        cfg[RESOLVED_ENV_FIELD]["api_key"] = "U1_API_KEY"
     if os.environ.get("U1_MODEL"):
         cfg["model"] = os.environ["U1_MODEL"]
     if os.environ.get("U1_WORKSPACE"):
@@ -89,9 +95,23 @@ def load_config() -> dict[str, Any]:
     return cfg
 
 
+def persistable_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Config as it may be written to disk: resolved secrets omitted (OD-16 D-A).
+
+    A secret value that arrived via resolution (U1_* env or tenant
+    ``api_key_env`` injection) is recorded under ``RESOLVED_ENV_FIELD`` and
+    is dropped here, so the next load re-resolves it from its source.
+    Operator-typed literal values carry no marker and are kept.
+    """
+    out = {key: value for key, value in cfg.items() if key != RESOLVED_ENV_FIELD}
+    for field in cfg.get(RESOLVED_ENV_FIELD, {}):
+        out.pop(field, None)
+    return out
+
+
 def save_config(cfg: dict[str, Any]) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    CONFIG_FILE.write_text(json.dumps(persistable_config(cfg), indent=2), encoding="utf-8")
 
 
 def resolve_config(tenant_name: str | None = None) -> dict[str, Any]:
@@ -351,6 +371,20 @@ def agent_turn(session: Session, transport: httpx.BaseTransport | None = None) -
     return "Stopped after the maximum tool-step budget. Review the current state before continuing."
 
 
+def new_session(cfg: dict[str, Any]) -> Session:
+    """A new live session that persists into its governed session directory.
+
+    The id is minted here so ``persist_dir`` is the directory Governance
+    already creates — workspace ``.u1/session-<id>`` — and history, ledger,
+    receipts, nonces, and replay state share it. This is the harness's
+    runner pattern (evalharness/u1_eval/runner.py), applied to the live
+    paths so the run book's resume promise is true (OD-16 D-A).
+    """
+    session_id = uuid.uuid4().hex
+    persist_dir = workspace_root(cfg) / ".u1" / f"session-{session_id}"
+    return Session(cfg=cfg, principal=session_principal(cfg), persist_dir=persist_dir)
+
+
 def load_session(cfg: dict[str, Any], session_id: str) -> Session:
     """Resume a persisted session by id, fail-closed (OD-10 D-B).
 
@@ -403,7 +437,10 @@ def configure(
     if workspace is not None:
         cfg["workspace"] = str(Path(workspace).expanduser().resolve())
     if api_key is not None:
+        # An operator-typed literal this run: provenance flips from
+        # resolved to literal, so it is persisted like any other setting.
         cfg["api_key"] = api_key
+        cfg.setdefault(RESOLVED_ENV_FIELD, {}).pop("api_key", None)
     save_config(cfg)
     console.print(f"[green]Saved[/green] {CONFIG_FILE}")
 
@@ -569,7 +606,7 @@ def run(
     cfg = resolve_config(_resolved_tenant(ctx, tenant))
     root = workspace_root(cfg)
     root.mkdir(parents=True, exist_ok=True)
-    session = Session(cfg=cfg, principal=session_principal(cfg))
+    session = new_session(cfg)
     session.history.append({"role": "user", "content": task})
     answer = agent_turn(session)
     console.print(Markdown(answer or "(no response)"))
@@ -585,7 +622,7 @@ def _repl_session(cfg: dict[str, Any], session_id: str | None) -> Session:
             raise SystemExit(1) from None
         console.print(f"[green]resumed session[/green] {session_id}")
         return session
-    session = Session(cfg=cfg, principal=session_principal(cfg))
+    session = new_session(cfg)
     console.print(f"[dim]session[/dim] {session.governance.session_id}")
     return session
 

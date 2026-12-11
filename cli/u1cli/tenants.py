@@ -68,6 +68,12 @@ _ENV_BEATS_TENANT = {
     "model": "U1_MODEL",
 }
 
+# Config key recording which secret-class fields arrived via resolution
+# (U1_* env or tenant api_key_env injection) rather than as operator-typed
+# literals (OD-16 D-A). save_config strips marked fields so a resolved key
+# never lands in plaintext config; the marker itself is never persisted.
+RESOLVED_ENV_FIELD = "_resolved_env"
+
 
 class UnknownTenantError(Exception):
     """No profile exists for the named tenant (fail closed)."""
@@ -182,7 +188,12 @@ def apply_tenant(cfg: dict[str, Any], tenant: dict[str, Any], name: str) -> dict
         if field in tenant and os.environ.get(_ENV_BEATS_TENANT.get(key, "")) is None:
             merged[key] = tenant[field]
     if "api_key_env" in tenant and not os.environ.get("U1_API_KEY"):
-        merged["api_key"] = os.environ.get(str(tenant["api_key_env"]), merged.get("api_key", ""))
+        env_name = str(tenant["api_key_env"])
+        merged["api_key"] = os.environ.get(env_name, merged.get("api_key", ""))
+        if os.environ.get(env_name):
+            # Provenance (OD-16 D-A): the key was resolved from the
+            # tenant's env var — never persisted to plaintext config.
+            merged[RESOLVED_ENV_FIELD] = {**merged.get(RESOLVED_ENV_FIELD, {}), "api_key": env_name}
     if "retention_n" in tenant:
         merged["retention_turns"] = tenant["retention_n"]
     merged["tenant"] = name
