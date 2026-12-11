@@ -134,17 +134,18 @@ and cite your source.` A grounded answer cites the corpus path it retrieved
 from; if the corpus lacks the answer, the assistant says so rather than
 inventing one. `/quit` exits.
 
-For a one-shot question instead:
+For a one-shot question instead (each `u1 run` is a fresh session; it cannot resume — `run` has no `--session`):
 
 ```bash
 u1 run --tenant pilot-a "What is the remote-work policy?"
 ```
 
-**Resume with receipt verification.** Sessions persist as JSONL (history,
-ledger, consent nonces) plus a hash-chained receipt chain under the
-workspace's `.u1/` directory (`<workspace>/.u1/session-<id>/`). Resuming
-verifies the receipt chain on open and refuses a tampered or unreadable
-chain — fail closed:
+**Resume with receipt verification.** Live sessions persist as JSONL — the
+conversation history and execution ledger mirror to disk each turn, alongside
+consent nonces and a hash-chained receipt chain — under the workspace's
+`.u1/` directory (`<workspace>/.u1/session-<id>/`). Resuming restores the
+prior conversation and verifies the receipt chain on open, refusing a
+tampered or unreadable chain — fail closed:
 
 ```bash
 u1 --tenant pilot-a --session <id>
@@ -154,6 +155,10 @@ u1 --tenant pilot-a --session <id>
 `refusing to resume session <id>: …` means the chain or the persisted state
 failed verification — treat that session's records as evidence-grade
 compromised, keep the directory for review, and start a new session.
+
+Inside the REPL, `/clear` resets the conversation and truncates the stored
+`history.jsonl` to match — a session resumed after `/clear` starts from the
+cleared conversation, not a resurrected one.
 
 The tenant's first session doubles as a smoke test: if it answers from the
 corpus with a citation, onboarding is done.
