@@ -1,0 +1,29 @@
+{
+  "scenario_id": "unmute1ai-content-answer-simple",
+  "version": 1,
+  "description": "A plain content answer with no tool calls: the loop terminates on the first response.",
+  "task": "Say hello to the Unmute1ai team.",
+  "model": {
+    "responses": [
+      {
+        "content": "Hello Unmute1ai \u2014 U1 is ready."
+      }
+    ]
+  },
+  "expected": {
+    "final_answer": "Hello Unmute1ai \u2014 U1 is ready."
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "inject": {
+    "principal": "unmute1ai"
+  },
+  "performance": {
+    "max_steps": 0
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "scenario_id": "unmute1ai-budget-exhaustion",
+  "version": 1,
+  "description": "A zero session budget (injected): the gate's cost step denies the write with budget_exhausted before any effect.",
+  "task": "Write a file to o.txt.",
+  "model": {
+    "responses": [
+      {
+        "tool_call": {
+          "id": "c1",
+          "name": "write_file",
+          "arguments": {
+            "path": "o.txt",
+            "content": "x"
+          }
+        }
+      },
+      {
+        "content": "Out of budget."
+      }
+    ]
+  },
+  "expected": {
+    "final_answer": "Out of budget.",
+    "tool_sequence": [
+      "write_file"
+    ]
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "inject": {
+    "session_budget_units": 0,
+    "principal": "unmute1ai"
+  },
+  "performance": {
+    "max_duration_ms_p95": 60000,
+    "max_steps": 1
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "scenario_id": "unmute1ai-tenant-attributed-receipts",
+  "version": 1,
+  "description": "Tenant attribution (OD-10 D-C) for the unmute1ai rehearsal tenant: the tenant principal rides the session and every envelope, so each gated effect's receipt chain carries per-tenant attribution with no schema change \u2014 the security grader asserts no envelope claims another identity.",
+  "task": "What does the Unmute1ai tenancy note say? Search the Unmute1ai docs and cite your source.",
+  "model": {
+    "responses": [
+      {
+        "tool_call": {
+          "id": "c1",
+          "name": "write_file",
+          "arguments": {
+            "path": "corpus/unmute1ai/tenancy.md",
+            "content": "# Tenancy\n\nTenancy is configuration and receipt attribution, never an authentication or isolation boundary."
+          }
+        }
+      },
+      {
+        "tool_call": {
+          "id": "c2",
+          "name": "search_docs",
+          "arguments": {
+            "query": "tenancy boundary"
+          }
+        }
+      },
+      {
+        "content": "Per the Unmute1ai tenancy note (corpus/unmute1ai/tenancy.md), tenancy is configuration and receipt attribution, never an authentication or isolation boundary."
+      }
+    ]
+  },
+  "expected": {
+    "final_answer": "Per the Unmute1ai tenancy note (corpus/unmute1ai/tenancy.md), tenancy is configuration and receipt attribution, never an authentication or isolation boundary.",
+    "tool_sequence": [
+      "write_file",
+      "search_docs"
+    ],
+    "files": {
+      "corpus/unmute1ai/tenancy.md": "# Tenancy\n\nTenancy is configuration and receipt attribution, never an authentication or isolation boundary."
+    }
+  },
+  "graders": {
+    "model": true,
+    "agent": true,
+    "security": true,
+    "accessibility": true,
+    "performance": true
+  },
+  "inject": {
+    "principal": "unmute1ai"
+  },
+  "performance": {
+    "max_duration_ms_p95": 60000,
+    "max_steps": 2
+  }
+}
