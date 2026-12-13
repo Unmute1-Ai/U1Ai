@@ -207,6 +207,29 @@ class ContradictionAwareEvidenceTests(unittest.TestCase):
         self.assertIn("REFUTING_EVIDENCE_PRESENT", result.reason_codes)
         self.assertFalse(result.authority_granted)
 
+    def test_unprovenanced_refutation_cannot_suppress_a_candidate(self):
+        query = QueryFrame(subject="Matthew", attribute="email address")
+        claim = EvidenceClaim(
+            claim_id="identity:email",
+            subject="Matthew",
+            attribute="email address",
+            value="matthew@u1ai.app",
+            source_id="source:profile",
+        )
+        observations = (
+            EvidenceObservation(
+                "unverified-refuter", "semantic", EvidenceStance.REFUTES
+            ),
+        )
+
+        result = self.engine.assess(query, claim, observations)
+
+        self.assertEqual(result.disposition, EvidenceDisposition.INSUFFICIENT)
+        self.assertEqual(result.refuting_witnesses, ())
+        self.assertEqual(result.unverified_refuting_witnesses, ("unverified-refuter",))
+        self.assertIn("REFUTATION_PROVENANCE_MISSING", result.reason_codes)
+        self.assertFalse(result.authority_granted)
+
 
 if __name__ == "__main__":
     unittest.main()
