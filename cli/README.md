@@ -96,13 +96,20 @@ Current foundation:
   turn requests/results, adapter protocol, and explicit provider registry.
 - `u1cli.state_store`: local SQLite profile and memory storage shared across
   providers, plus a hash-chained local event history.
+- `u1cli.evidence`: contradiction-aware claim assessment, exact subject and
+  attribute matching, qualifier checks, refutation handling, and provenance
+  lineage grouping.
 - `tests/test_universal_contract.py`: contract validation, profile persistence,
   principal scoping, and event-chain tamper detection.
+- `tests/test_contradiction_aware_evidence.py`: FX7, FG8, FR14, provenance
+  correlation, missing-lineage, and refutation regression fixtures.
 
 Important boundaries:
 
 - This state-store foundation is not yet wired into the interactive CLI or
   provider adapters.
+- The evidence engine is a deterministic assessment component. It does not
+  assign confidence, decide final answer policy, or grant authority.
 - The current executable CLI still supports OpenAI Responses and an
   OpenAI-compatible Chat Completions endpoint; native Claude and Gemini
   adapters are not implemented yet.
@@ -114,3 +121,8 @@ Important boundaries:
 - No model can grant itself permissions. The U1Si-Q/Sentinel authority gate
   remains a required separate integration before consequential tools can be
   treated as governed execution.
+
+See `CONTRADICTION_AWARE_EVIDENCE.md` for the evidence contract and integration
+boundary. The December 9, 2026 Jake fresh-generalization dataset remains a
+frozen external regression corpus; the focused CLI fixtures are not a
+replacement for its original raw questions and traces.
