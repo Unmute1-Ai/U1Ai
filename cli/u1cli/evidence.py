@@ -258,7 +258,13 @@ class ContradictionAwareEvidenceEngine:
             for code in reasons
         )
         missing_context = any(
-            code.endswith("_MISSING") or code.startswith("CLAIM_QUALIFIER_MISSING:")
+            code in {
+                "QUERY_SUBJECT_MISSING",
+                "QUERY_ATTRIBUTE_MISSING",
+                "CLAIM_SUBJECT_MISSING",
+                "CLAIM_ATTRIBUTE_MISSING",
+            }
+            or code.startswith("CLAIM_QUALIFIER_MISSING:")
             for code in reasons
         )
         if hard_mismatch or refute:
