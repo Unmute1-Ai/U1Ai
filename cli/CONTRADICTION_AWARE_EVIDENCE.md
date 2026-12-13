@@ -33,7 +33,9 @@ must translate their outputs into the canonical types in u1cli.evidence.
 2. Exact canonical attribute identity.
 3. Every explicit query qualifier, including distinctions such as
    purpose=personal versus purpose=business.
-4. Refuting observations.
+4. Refuting observations, with provenance required before a refutation can
+   contradict a candidate. An unprovenanced refutation makes the assessment
+   insufficient rather than silently suppressing the candidate.
 5. Provenance overlap across supporting witnesses.
 
 The module intentionally uses exact normalized identifiers, not fuzzy
