@@ -138,6 +138,7 @@ class EvidenceAssessment:
     reason_codes: tuple[str, ...]
     supporting_witnesses: tuple[str, ...]
     refuting_witnesses: tuple[str, ...]
+    unverified_refuting_witnesses: tuple[str, ...]
     independent_support_groups: tuple[tuple[str, ...], ...]
     support_observations_without_provenance: tuple[str, ...]
     authority_granted: bool = False
@@ -241,13 +242,19 @@ class ContradictionAwareEvidenceEngine:
         refute = [
             item for item in observations if item.stance is EvidenceStance.REFUTES
         ]
+        verified_refute = [item for item in refute if item.has_provenance]
+        unverified_refute = tuple(
+            sorted(item.witness_id for item in refute if not item.has_provenance)
+        )
         missing_provenance = tuple(
             sorted(item.witness_id for item in support if not item.has_provenance)
         )
         groups = _lineage_groups(observations)
 
-        if refute:
+        if verified_refute:
             reasons.append("REFUTING_EVIDENCE_PRESENT")
+        if unverified_refute:
+            reasons.append("REFUTATION_PROVENANCE_MISSING")
         if missing_provenance:
             reasons.append("SUPPORT_PROVENANCE_MISSING")
         if len(support) > 1 and len(groups) < len(support) - len(missing_provenance):
@@ -267,9 +274,9 @@ class ContradictionAwareEvidenceEngine:
             or code.startswith("CLAIM_QUALIFIER_MISSING:")
             for code in reasons
         )
-        if hard_mismatch or refute:
+        if hard_mismatch or verified_refute:
             disposition = EvidenceDisposition.CONTRADICTED
-        elif missing_context:
+        elif missing_context or unverified_refute:
             disposition = EvidenceDisposition.INSUFFICIENT
         else:
             disposition = EvidenceDisposition.COMPATIBLE
@@ -279,7 +286,8 @@ class ContradictionAwareEvidenceEngine:
             disposition=disposition,
             reason_codes=tuple(dict.fromkeys(reasons)),
             supporting_witnesses=tuple(sorted(item.witness_id for item in support)),
-            refuting_witnesses=tuple(sorted(item.witness_id for item in refute)),
+            refuting_witnesses=tuple(sorted(item.witness_id for item in verified_refute)),
+            unverified_refuting_witnesses=unverified_refute,
             independent_support_groups=groups,
             support_observations_without_provenance=missing_provenance,
             authority_granted=False,
