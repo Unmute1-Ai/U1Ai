@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha3_256
 import json
+import hmac
 from typing import Any, Mapping
 
 from .authorization import AuthorizationDecision
@@ -117,6 +118,23 @@ class SentinelV37Authorizer:
         if not isinstance(receipt, dict) or receipt.get("decision") != "ALLOW":
             reason = receipt.get("reason", "sentinel_denied") if isinstance(receipt, dict) else "sentinel_invalid_receipt"
             return AuthorizationDecision(False, str(reason), "u1si-q-sentinel-v3")
+
+        receipt_hash = receipt.get("receipt_hash")
+        signature = receipt.get("signature_ed25519")
+        receipt_key = getattr(self.sentinel, "receipt_key", None)
+        if not isinstance(receipt_hash, str) or not isinstance(signature, str) or receipt_key is None:
+            return AuthorizationDecision(False, "sentinel_signed_receipt_missing", "u1si-q-sentinel-v3")
+        try:
+            signed_body = {
+                key: value for key, value in receipt.items()
+                if key not in {"receipt_hash", "signature_ed25519", "credential"}
+            }
+            expected_hash = _canonical_digest(signed_body)
+            if not hmac.compare_digest(expected_hash, receipt_hash):
+                return AuthorizationDecision(False, "sentinel_receipt_hash_invalid", "u1si-q-sentinel-v3")
+            receipt_key.public_key().verify(bytes.fromhex(signature), bytes.fromhex(receipt_hash))
+        except Exception:
+            return AuthorizationDecision(False, "sentinel_receipt_signature_invalid", "u1si-q-sentinel-v3")
 
         credential = receipt.get("credential")
         if not isinstance(credential, str) or not credential:
