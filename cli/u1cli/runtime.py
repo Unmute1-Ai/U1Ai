@@ -61,8 +61,9 @@ class AgentRuntime:
                 if self.memory_limit
                 else []
             )
-            if profile is not None or memories:
+            if True:
                 context = {
+                    "principal_id": principal_id,
                     "profile": profile,
                     "memories": memories,
                 }
