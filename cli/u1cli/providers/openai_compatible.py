@@ -10,16 +10,18 @@ from ..contract import AgentMessage, AgentTurnRequest, AgentTurnResult
 
 
 class OpenAICompatibleAdapter:
-    provider_id = "openai-compatible"
-
     def __init__(
         self,
         *,
         base_url: str,
+        provider_id: str = "openai-compatible",
         api_key: str = "",
         timeout: float = 90.0,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
+        if not provider_id.strip():
+            raise ValueError("provider_id is required.")
+        self.provider_id = provider_id.strip().lower()
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
