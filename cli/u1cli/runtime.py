@@ -50,6 +50,7 @@ class AgentRuntime:
 
         adapter = self.providers.get(request.provider)
         handlers = dict(tool_handlers or {})
+        declared_tools = {tool.name for tool in request.tools}
         turn_id = str(uuid.uuid4())
 
         def audit(event_type: str, payload: dict[str, Any]) -> None:
@@ -67,6 +68,13 @@ class AgentRuntime:
                     "reason": "Tool arguments must be a JSON object.",
                 })
                 return "DENIED: tool arguments must be a JSON object."
+
+            if tool_name not in declared_tools:
+                audit("tool.denied", {
+                    "tool": tool_name,
+                    "reason": "Tool was not declared in the canonical request.",
+                })
+                return "DENIED: tool was not declared in the canonical request."
 
             handler = handlers.get(tool_name)
             if handler is None:
