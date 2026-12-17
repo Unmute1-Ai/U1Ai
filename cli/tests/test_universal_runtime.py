@@ -3,6 +3,10 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from dataclasses import asdict
+from types import SimpleNamespace
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pathlib import Path
 
 import httpx
@@ -19,6 +23,7 @@ from u1cli.providers.anthropic import AnthropicMessagesAdapter
 from u1cli.providers.gemini import GeminiAdapter
 from u1cli.providers.openai_compatible import OpenAICompatibleAdapter
 from u1cli.runtime import AgentRuntime
+from u1cli.sentinel import SentinelV37Authorizer, _canonical_digest
 from u1cli.state_store import StateStore
 
 
@@ -150,6 +155,116 @@ class RuntimeAuthorizationTests(unittest.TestCase):
         )
         self.assertIn("DENIED", result.text)
         self.assertEqual(self.calls, [])
+
+
+class FakeSentinelV37:
+    def __init__(self):
+        self.models = {"test-model": SimpleNamespace(artifact_digest="model-sha3-digest")}
+        self.components = {"u1-runtime": object()}
+        self.receipt_key = Ed25519PrivateKey.generate()
+        self.used = set()
+        self.last_proposal = None
+        self.tamper_receipt = False
+        self.allow = True
+
+    def authorize(self, proposal):
+        self.last_proposal = proposal
+        if not self.allow:
+            return {"decision": "DENY", "reason": "principal_not_authorized"}
+        nonce = "one-time-nonce"
+        credential = f"{_canonical_digest({'p': asdict(proposal), 'nonce': nonce})}:{nonce}"
+        body = {
+            "ts": 1,
+            "proposal": asdict(proposal),
+            "decision": "ALLOW",
+            "reason": "policy_satisfied",
+            "credential_issued": True,
+            "prev": "0" * 64,
+        }
+        receipt_hash = _canonical_digest(body)
+        signature = self.receipt_key.sign(bytes.fromhex(receipt_hash)).hex()
+        if self.tamper_receipt:
+            body["reason"] = "tampered_after_signing"
+        return {
+            **body,
+            "receipt_hash": receipt_hash,
+            "signature_ed25519": signature,
+            "credential": credential,
+        }
+
+    def consume(self, credential, proposal):
+        if proposal != self.last_proposal or credential in self.used:
+            return False
+        nonce = credential.split(":")[-1]
+        expected = f"{_canonical_digest({'p': asdict(proposal), 'nonce': nonce})}:{nonce}"
+        if credential != expected:
+            return False
+        self.used.add(credential)
+        return True
+
+
+class SentinelBridgeTests(unittest.TestCase):
+    def test_runtime_calls_handler_only_after_verified_sentinel_credential_consumed(self):
+        sentinel = FakeSentinelV37()
+        authorizer = SentinelV37Authorizer(sentinel=sentinel, component_id="u1-runtime")
+        adapter = FakeAdapter()
+        registry = ProviderRegistry()
+        registry.register(adapter)
+        runtime = AgentRuntime(providers=registry, authorizer=authorizer)
+        effects = []
+        result = runtime.run_turn(
+            principal_id="user-1",
+            request=request(),
+            tool_handlers={"write_note": lambda args: effects.append(args) or "saved"},
+        )
+        self.assertEqual(result.text, "saved")
+        self.assertEqual(effects, [{"text": "hello"}])
+        self.assertEqual(len(sentinel.used), 1)
+        self.assertEqual(sentinel.last_proposal.resource, _canonical_digest({
+            "tool": "write_note",
+            "arguments": {"text": "hello"},
+            "provider": "fake",
+            "model": "test-model",
+        }))
+
+    def test_sentinel_denial_prevents_host_effect(self):
+        sentinel = FakeSentinelV37()
+        sentinel.allow = False
+        authorizer = SentinelV37Authorizer(sentinel=sentinel, component_id="u1-runtime")
+        adapter = FakeAdapter()
+        registry = ProviderRegistry()
+        registry.register(adapter)
+        runtime = AgentRuntime(providers=registry, authorizer=authorizer)
+        effects = []
+        result = runtime.run_turn(
+            principal_id="user-1",
+            request=request(),
+            tool_handlers={"write_note": lambda args: effects.append(args) or "saved"},
+        )
+        self.assertIn("DENIED", result.text)
+        self.assertEqual(effects, [])
+        self.assertEqual(sentinel.used, set())
+
+    def test_tampered_sentinel_receipt_prevents_credential_consumption(self):
+        sentinel = FakeSentinelV37()
+        sentinel.tamper_receipt = True
+        authorizer = SentinelV37Authorizer(sentinel=sentinel, component_id="u1-runtime")
+        decision = authorizer.authorize(
+            principal_id="user-1", provider="fake", model="test-model",
+            tool_name="write_note", arguments={"text": "hello"},
+        )
+        self.assertFalse(decision.allowed)
+        self.assertEqual(sentinel.used, set())
+
+    def test_unadmitted_model_or_component_fails_closed(self):
+        sentinel = FakeSentinelV37()
+        authorizer = SentinelV37Authorizer(sentinel=sentinel, component_id="missing-component")
+        decision = authorizer.authorize(
+            principal_id="user-1", provider="fake", model="test-model",
+            tool_name="write_note", arguments={"text": "hello"},
+        )
+        self.assertFalse(decision.allowed)
+        self.assertEqual(sentinel.used, set())
 
 
 class ProviderAdapterTests(unittest.TestCase):
