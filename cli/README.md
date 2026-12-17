@@ -114,3 +114,67 @@ Important boundaries:
 - No model can grant itself permissions. The U1Si-Q/Sentinel authority gate
   remains a required separate integration before consequential tools can be
   treated as governed execution.
+
+
+## U1 universal runtime (U1-AHC 1.0)
+
+The provider-neutral runtime is available as an additive layer under
+`u1cli.runtime`. It uses the canonical contract in `u1cli.contract`
+and an explicit `ProviderRegistry`. The runtime, not the model or provider,
+owns tool execution:
+
+- `u1cli.authorization` defines the host authorization contract and a
+  deny-by-default implementation.
+- `u1cli.runtime.AgentRuntime` wraps every provider tool callback. A call
+  must be declared in the canonical request, have a registered host handler,
+  and receive an explicit allow decision from the host authorizer before
+  the handler can execute.
+- Authorization policy errors, missing policies, unknown tools, and
+  malformed decisions fail closed. Provider output cannot grant permission.
+- Audit events record turn start/completion and tool authorization,
+  denial, failure, and completion. The existing SQLite chain is
+  tamper-evident, not signed and not a Glass Box receipt.
+
+Provider adapters currently include:
+- `OpenAICompatibleAdapter`: OpenAI Chat Completions-compatible endpoints,
+  including local OpenAI-compatible servers. Set `provider_id` to a
+  deliberate registry key such as `openai`, `ollama`, or `muse`;
+  the endpoint must implement the Chat Completions tool-call protocol.
+- `AnthropicMessagesAdapter`: native Anthropic Messages API.
+- `GeminiAdapter`: Google Gemini generateContent API.
+
+Example wiring (the host must supply its real authorization policy and
+real tool handlers):
+
+```python
+from u1cli.authorization import DenyByDefaultAuthorizer
+from u1cli.contract import ProviderRegistry
+from u1cli.providers import (
+    AnthropicMessagesAdapter,
+    GeminiAdapter,
+    OpenAICompatibleAdapter,
+)
+from u1cli.runtime import AgentRuntime
+
+registry = ProviderRegistry()
+registry.register(OpenAICompatibleAdapter(
+    provider_id="openai",
+    base_url="https://api.openai.com/v1",
+    api_key="...",
+))
+registry.register(AnthropicMessagesAdapter(api_key="..."))
+registry.register(GeminiAdapter(api_key="..."))
+
+runtime = AgentRuntime(
+    providers=registry,
+    authorizer=DenyByDefaultAuthorizer(),  # safe until Sentinel is wired
+)
+```
+
+The adapters are transport implementations, not proof of live vendor
+connectivity. Tests use mocked HTTP responses and do not require credentials
+or make network calls. The runtime currently supplies a host authorization
+interface, not a completed U1Si-Q/Sentinel production integration. Signed
+Glass Box receipts, replay-safe consequential execution, persistent shared
+conversation memory, provider parity evaluation, and live credential-backed
+smoke tests remain release gates.
