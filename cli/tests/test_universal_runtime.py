@@ -23,7 +23,7 @@ from u1cli.providers.anthropic import AnthropicMessagesAdapter
 from u1cli.providers.gemini import GeminiAdapter
 from u1cli.providers.openai_compatible import OpenAICompatibleAdapter
 from u1cli.runtime import AgentRuntime
-from u1cli.sentinel import SentinelV37Authorizer, _canonical_digest
+from u1cli.sentinel import SentinelV3Authorizer, _canonical_digest
 from u1cli.state_store import StateStore
 
 
@@ -206,7 +206,7 @@ class FakeSentinelV37:
 class SentinelBridgeTests(unittest.TestCase):
     def test_runtime_calls_handler_only_after_verified_sentinel_credential_consumed(self):
         sentinel = FakeSentinelV37()
-        authorizer = SentinelV37Authorizer(sentinel=sentinel, component_id="u1-runtime")
+        authorizer = SentinelV3Authorizer(sentinel=sentinel, component_id="u1-runtime")
         adapter = FakeAdapter()
         registry = ProviderRegistry()
         registry.register(adapter)
@@ -230,7 +230,7 @@ class SentinelBridgeTests(unittest.TestCase):
     def test_sentinel_denial_prevents_host_effect(self):
         sentinel = FakeSentinelV37()
         sentinel.allow = False
-        authorizer = SentinelV37Authorizer(sentinel=sentinel, component_id="u1-runtime")
+        authorizer = SentinelV3Authorizer(sentinel=sentinel, component_id="u1-runtime")
         adapter = FakeAdapter()
         registry = ProviderRegistry()
         registry.register(adapter)
@@ -248,7 +248,7 @@ class SentinelBridgeTests(unittest.TestCase):
     def test_tampered_sentinel_receipt_prevents_credential_consumption(self):
         sentinel = FakeSentinelV37()
         sentinel.tamper_receipt = True
-        authorizer = SentinelV37Authorizer(sentinel=sentinel, component_id="u1-runtime")
+        authorizer = SentinelV3Authorizer(sentinel=sentinel, component_id="u1-runtime")
         decision = authorizer.authorize(
             principal_id="user-1", provider="fake", model="test-model",
             tool_name="write_note", arguments={"text": "hello"},
@@ -258,7 +258,7 @@ class SentinelBridgeTests(unittest.TestCase):
 
     def test_unadmitted_model_or_component_fails_closed(self):
         sentinel = FakeSentinelV37()
-        authorizer = SentinelV37Authorizer(sentinel=sentinel, component_id="missing-component")
+        authorizer = SentinelV3Authorizer(sentinel=sentinel, component_id="missing-component")
         decision = authorizer.authorize(
             principal_id="user-1", provider="fake", model="test-model",
             tool_name="write_note", arguments={"text": "hello"},
