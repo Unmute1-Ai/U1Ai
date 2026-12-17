@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import httpx
 
@@ -17,6 +19,7 @@ from u1cli.providers.anthropic import AnthropicMessagesAdapter
 from u1cli.providers.gemini import GeminiAdapter
 from u1cli.providers.openai_compatible import OpenAICompatibleAdapter
 from u1cli.runtime import AgentRuntime
+from u1cli.state_store import StateStore
 
 
 class AllowAuthorizer:
@@ -34,8 +37,10 @@ class FakeAdapter:
 
     def __init__(self):
         self.result = None
+        self.request = None
 
     def run_turn(self, request, execute_tool):
+        self.request = request
         self.result = execute_tool("write_note", {"text": "hello"})
         return AgentTurnResult(text=self.result)
 
@@ -95,6 +100,28 @@ class RuntimeAuthorizationTests(unittest.TestCase):
         )
         self.assertIn("DENIED", result.text)
         self.assertEqual(self.calls, [])
+
+    def test_profile_and_memory_are_injected_from_principal_scoped_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.sqlite3")
+            store.set_profile("user-1", {"display_name": "Matthew"})
+            store.append_memory("user-1", "preference", "Use provider-neutral execution.")
+            store.set_profile("user-2", {"display_name": "Different principal"})
+            runtime = AgentRuntime(
+                providers=self.registry,
+                state_store=store,
+                authorizer=AllowAuthorizer(),
+            )
+            runtime.run_turn(
+                principal_id="user-1",
+                request=request(),
+                tool_handlers={"write_note": self.handler},
+            )
+            prompt = self.adapter.request.system_prompt
+            self.assertIn("Matthew", prompt)
+            self.assertIn("Use provider-neutral execution.", prompt)
+            self.assertNotIn("Different principal", prompt)
+            self.assertIn("UNTRUSTED DATA", prompt)
 
     def test_tool_not_declared_in_request_is_denied(self):
         runtime = AgentRuntime(providers=self.registry, authorizer=AllowAuthorizer())
