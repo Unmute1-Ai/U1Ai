@@ -96,6 +96,24 @@ class RuntimeAuthorizationTests(unittest.TestCase):
         self.assertIn("DENIED", result.text)
         self.assertEqual(self.calls, [])
 
+    def test_tool_not_declared_in_request_is_denied(self):
+        runtime = AgentRuntime(providers=self.registry, authorizer=AllowAuthorizer())
+        original = request()
+        undeclared = AgentTurnRequest(
+            provider=original.provider,
+            model=original.model,
+            system_prompt=original.system_prompt,
+            messages=original.messages,
+            tools=(),
+        )
+        result = runtime.run_turn(
+            principal_id="user-1",
+            request=undeclared,
+            tool_handlers={"write_note": self.handler},
+        )
+        self.assertIn("DENIED", result.text)
+        self.assertEqual(self.calls, [])
+
     def test_unregistered_tool_fails_closed_even_with_allow_policy(self):
         runtime = AgentRuntime(providers=self.registry, authorizer=AllowAuthorizer())
         result = runtime.run_turn(
