@@ -41,7 +41,7 @@ class SentinelProposal:
     official_alert: bool = False
 
 
-class SentinelV37Authorizer:
+class SentinelV3Authorizer:
     """Use the admitted SentinelV3 registry and policy as the runtime PDP.
 
     `sentinel` is an initialized instance of the existing
