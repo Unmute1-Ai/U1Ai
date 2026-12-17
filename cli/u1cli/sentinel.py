@@ -19,7 +19,7 @@ from .authorization import AuthorizationDecision
 
 
 def _canonical_digest(value: Any) -> str:
-    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return sha3_256(encoded.encode("utf-8")).hexdigest()
 
 
