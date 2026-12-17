@@ -1,7 +1,7 @@
 """Fail-closed authorization contracts for provider-independent tool execution."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol
 
 
@@ -10,6 +10,7 @@ class AuthorizationDecision:
     allowed: bool
     reason: str
     policy_id: str = "unspecified"
+    evidence: Mapping[str, Any] = field(default_factory=dict)
 
 
 class ToolAuthorizer(Protocol):
