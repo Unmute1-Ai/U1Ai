@@ -139,6 +139,7 @@ class AgentRuntime:
             audit("tool.authorized", {
                 "tool": tool_name,
                 "policy_id": decision.policy_id,
+                "authority_evidence": dict(decision.evidence),
             })
             try:
                 result = handler(arguments)
