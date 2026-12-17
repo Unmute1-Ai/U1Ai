@@ -178,3 +178,48 @@ interface, not a completed U1Si-Q/Sentinel production integration. Signed
 Glass Box receipts, replay-safe consequential execution, persistent shared
 conversation memory, provider parity evaluation, and live credential-backed
 smoke tests remain release gates.
+
+
+### U1Si-Q / SentinelV3 authority bridge
+
+`u1cli.sentinel.SentinelV37Authorizer` adapts the runtime to the existing
+`u1_briefops.sentinel.SentinelV3` API. The host must install/import the
+U1 BriefOps Sentinel package, initialize Sentinel with trusted issuers and
+principal/action policy, cryptographically admit model manifests, and admit
+the runtime component before constructing the adapter.
+
+```python
+from u1_briefops.sentinel import SentinelV3
+from u1cli.sentinel import SentinelV37Authorizer
+from u1cli.runtime import AgentRuntime
+
+sentinel = SentinelV3(
+    trusted_issuers={"your-configured-model-issuer"},
+    policy={"your-authenticated-principal": {"write_note"}},
+)
+# Admit signed model and component manifests using Sentinel's admission APIs.
+# Do not copy the example issuer or policy into a real deployment.
+authorizer = SentinelV37Authorizer(
+    sentinel=sentinel,
+    component_id="your-admitted-runtime-component",
+)
+runtime = AgentRuntime(
+    providers=registry,
+    authorizer=authorizer,
+)
+```
+
+The bridge binds tool name, arguments, provider, and model into the proposed
+resource digest. It requires an admitted model and component, asks Sentinel
+for an ALLOW, verifies the receipt's SHA3-256 hash and Ed25519 signature,
+then consumes Sentinel's exact single-use credential before returning ALLOW
+to the runtime. The host handler therefore cannot run before credential
+consumption. The signed receipt hash/signature are copied into the runtime
+audit chain; the credential itself is never copied into that audit record.
+
+This is a real code-level adapter, not a configured production authority
+deployment. The CLI wheel does not vendor or install the sibling
+`briefops/2026-09-10` package. The host must provide that package and its
+trusted configuration. The bridge tests use a contract-faithful fake
+Sentinel; a credential-backed end-to-end test against the installed
+BriefOps Sentinel package remains a release gate.
