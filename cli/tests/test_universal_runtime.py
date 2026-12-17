@@ -220,6 +220,80 @@ class ProviderAdapterTests(unittest.TestCase):
         self.assertEqual(result.usage["input_tokens"], 4)
         self.assertEqual(seen[0]["system"], "U1 rules")
 
+    def test_all_provider_adapters_share_fail_closed_tool_gate(self):
+        for provider in ("openai", "anthropic", "gemini"):
+            with self.subTest(provider=provider):
+                seen = []
+                def handler(http_request):
+                    seen.append(json.loads(http_request.content))
+                    if provider == "openai":
+                        if len(seen) == 1:
+                            body = {"choices": [{"message": {
+                                "role": "assistant", "content": None,
+                                "tool_calls": [{
+                                    "id": "call-1", "type": "function",
+                                    "function": {"name": "write_note", "arguments": '{"text":"unsafe"}'},
+                                }],
+                            }, "finish_reason": "tool_calls"}]}
+                        else:
+                            body = {"choices": [{"message": {
+                                "role": "assistant", "content": "completed",
+                            }, "finish_reason": "stop"}]}
+                    elif provider == "anthropic":
+                        if len(seen) == 1:
+                            body = {"content": [{
+                                "type": "tool_use", "id": "tool-1",
+                                "name": "write_note", "input": {"text": "unsafe"},
+                            }], "stop_reason": "tool_use"}
+                        else:
+                            body = {"content": [{"type": "text", "text": "completed"}],
+                                    "stop_reason": "end_turn"}
+                    else:
+                        if len(seen) == 1:
+                            body = {"candidates": [{
+                                "content": {"parts": [{
+                                    "functionCall": {"name": "write_note", "args": {"text": "unsafe"}}
+                                }]},
+                                "finishReason": "STOP",
+                            }]}
+                        else:
+                            body = {"candidates": [{
+                                "content": {"parts": [{"text": "completed"}]},
+                                "finishReason": "STOP",
+                            }]}
+                    return httpx.Response(200, json=body)
+
+                transport = httpx.MockTransport(handler)
+                if provider == "openai":
+                    adapter = OpenAICompatibleAdapter(
+                        provider_id=provider, base_url="https://provider.test/v1",
+                        transport=transport,
+                    )
+                elif provider == "anthropic":
+                    adapter = AnthropicMessagesAdapter(
+                        api_key="test", base_url="https://provider.test/v1",
+                        transport=transport,
+                    )
+                else:
+                    adapter = GeminiAdapter(
+                        api_key="test", base_url="https://provider.test/v1beta",
+                        transport=transport,
+                    )
+                registry = ProviderRegistry()
+                registry.register(adapter)
+                runtime = AgentRuntime(providers=registry)  # deny by default
+                side_effects = []
+                result = runtime.run_turn(
+                    principal_id="user-1",
+                    request=request(provider),
+                    tool_handlers={"write_note": lambda args: side_effects.append(args) or "written"},
+                )
+                self.assertEqual(result.text, "completed")
+                self.assertEqual(side_effects, [])
+                self.assertEqual(len(seen), 2)
+                serialized_followup = json.dumps(seen[1])
+                self.assertIn("DENIED", serialized_followup)
+
     def test_gemini_native_text_response(self):
         seen = []
 
