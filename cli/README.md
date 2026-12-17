@@ -182,7 +182,7 @@ smoke tests remain release gates.
 
 ### U1Si-Q / SentinelV3 authority bridge
 
-`u1cli.sentinel.SentinelV37Authorizer` adapts the runtime to the existing
+`u1cli.sentinel.SentinelV3Authorizer` adapts the runtime to the existing
 `u1_briefops.sentinel.SentinelV3` API. The host must install/import the
 U1 BriefOps Sentinel package, initialize Sentinel with trusted issuers and
 principal/action policy, cryptographically admit model manifests, and admit
@@ -190,7 +190,7 @@ the runtime component before constructing the adapter.
 
 ```python
 from u1_briefops.sentinel import SentinelV3
-from u1cli.sentinel import SentinelV37Authorizer
+from u1cli.sentinel import SentinelV3Authorizer
 from u1cli.runtime import AgentRuntime
 
 sentinel = SentinelV3(
@@ -199,7 +199,7 @@ sentinel = SentinelV3(
 )
 # Admit signed model and component manifests using Sentinel's admission APIs.
 # Do not copy the example issuer or policy into a real deployment.
-authorizer = SentinelV37Authorizer(
+authorizer = SentinelV3Authorizer(
     sentinel=sentinel,
     component_id="your-admitted-runtime-component",
 )
