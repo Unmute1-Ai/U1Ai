@@ -223,3 +223,17 @@ deployment. The CLI wheel does not vendor or install the sibling
 trusted configuration. The bridge tests use a contract-faithful fake
 Sentinel; a credential-backed end-to-end test against the installed
 BriefOps Sentinel package remains a release gate.
+
+
+## U1 Desktop Orchestrator
+
+Install the CLI package, then launch the local control plane:
+
+```bash
+python -m pip install -e .
+u1-desktop
+```
+
+Open `http://127.0.0.1:8765` in your browser. The dashboard stores task and notification metadata locally in `~/.u1/desktop/control.sqlite3`. Set `U1_DESKTOP_DB` to choose another database path and `U1_DESKTOP_PORT` to change the local port.
+
+The first dashboard milestone includes persistent task records, notification read state, and model selection per conversation. It is loopback-only and does not yet execute queued tasks, connect model inference, pair other computers, capture desktop screens, run skills, or implement remote takeover. Astra is shown as the requested model label; inference requires a separately configured, verified provider endpoint and model ID.

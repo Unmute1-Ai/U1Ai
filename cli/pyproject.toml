@@ -17,6 +17,7 @@ dependencies = [
 
 [project.scripts]
 u1 = "u1cli.main:app"
+u1-desktop = "u1cli.desktop_server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["u1cli"]
