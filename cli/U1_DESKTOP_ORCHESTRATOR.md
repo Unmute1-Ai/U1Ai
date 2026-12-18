@@ -29,9 +29,11 @@ One local control plane coordinates AI work across connected computers. It prese
 ## Current implementation in this branch
 
 - `u1cli.desktop_control.DesktopControlStore`: SQLite-backed task queue metadata, notifications, and per-conversation model selection.
+- `u1-desktop`: loopback-only local dashboard with task creation/listing, notification read state, and Astra/model selection.
 - State transitions are validated; approval-waiting, failed, and completed transitions emit notifications.
 - Local database directory/file permissions are restricted where supported.
 - Tests cover persistence, state validation, notification behavior, and model isolation.
+- The dashboard explicitly reports unconnected model inference, skill execution, device pairing, live desktop observation, takeover, and signed Glass Box receipt persistence.
 
 ## Integration gates still open
 
