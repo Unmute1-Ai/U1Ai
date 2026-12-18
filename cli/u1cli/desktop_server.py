@@ -14,7 +14,14 @@ from urllib.parse import urlparse
 from .desktop_control import DesktopControlStore
 
 DEFAULT_DB = Path(os.environ.get("U1_DESKTOP_DB", "~/.u1/desktop/control.sqlite3")).expanduser()
-STORE = DesktopControlStore(DEFAULT_DB)
+STORE: DesktopControlStore | None = None
+
+def get_store() -> DesktopControlStore:
+    global STORE
+    if STORE is None:
+        STORE = DesktopControlStore(DEFAULT_DB)
+    return STORE
+
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("U1_DESKTOP_PORT", "8765"))
 CONVERSATION_ID = "desktop-default"
@@ -86,6 +93,10 @@ class Handler(BaseHTTPRequestHandler):
         return data
 
     def do_GET(self) -> None:
+        host = self.headers.get("Host", "").split(":")[0]
+        if host not in {"127.0.0.1", "localhost"}:
+            self._json(403, {"detail": "Loopback host required."})
+            return
         path = urlparse(self.path).path
         if path == "/":
             body = HTML.encode("utf-8")
@@ -100,15 +111,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {
                 "runtime": "control-plane only",
                 "model_configured": configured,
-                "selected_model": STORE.get_chat_model(CONVERSATION_ID) or "astra",
+                "selected_model": get_store().get_chat_model(CONVERSATION_ID) or "astra",
                 "device_connected": False,
                 "desktop_observation": False,
                 "human_takeover": False,
             })
         elif path == "/api/tasks":
-            self._json(200, STORE.list_tasks())
+            self._json(200, get_store().list_tasks())
         elif path == "/api/notifications":
-            self._json(200, STORE.list_notifications())
+            self._json(200, get_store().list_notifications())
         elif path == "/api/models":
             model_id = os.environ.get("U1_MODEL", "astra")
             configured = bool(os.environ.get("U1_BASE_URL") and os.environ.get("U1_MODEL"))
@@ -119,6 +130,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"detail": "Not found."})
 
     def do_POST(self) -> None:
+        host = self.headers.get("Host", "").split(":")[0]
+        if host not in {"127.0.0.1", "localhost"}:
+            self._json(403, {"detail": "Loopback host required."})
+            return
         if self.headers.get("Origin") != f"http://{HOST}:{PORT}":
             self._json(403, {"detail": "Same-origin request required."})
             return
@@ -126,17 +141,17 @@ class Handler(BaseHTTPRequestHandler):
             body = self._body()
             path = urlparse(self.path).path
             if path == "/api/tasks":
-                task = STORE.create_task(
+                task = get_store().create_task(
                     str(body.get("title", "")),
                     str(body.get("description", "")),
                     str(body.get("model_id", "astra")),
                 )
                 self._json(201, task)
             elif path == "/api/chat/model":
-                STORE.set_chat_model(str(body.get("conversation_id", "")), str(body.get("model_id", "")))
+                get_store().set_chat_model(str(body.get("conversation_id", "")), str(body.get("model_id", "")))
                 self._json(200, {"saved": True})
             elif path == "/api/notifications/read":
-                STORE.mark_notification_read(str(body.get("notification_id", "")))
+                get_store().mark_notification_read(str(body.get("notification_id", "")))
                 self._json(200, {"read": True})
             else:
                 self._json(404, {"detail": "Not found."})
