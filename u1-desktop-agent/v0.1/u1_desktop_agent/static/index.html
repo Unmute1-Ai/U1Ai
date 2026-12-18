@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light"><title>U1 Desktop Agent</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar"><div><p class="eyebrow">UNMUTE1AI · LOCAL DESKTOP CONTROL</p><h1>U1 <span>Desktop Agent</span></h1><p class="sub">GraceOS1 / U1bella · Authority by design</p></div><div class="status" id="status" role="status" aria-live="polite"><i></i> Checking local agent…</div></header>
+    <section class="principle"><strong>Interpretation is not authorization.</strong><span>Every action is previewed, individually approved, and recorded. Nothing runs in the background.</span></section>
+    <section class="panel"><div class="section-head"><div><p class="eyebrow">ACTION COMPOSER</p><h2>What should U1 do?</h2></div><span class="tag">LOCAL ONLY</span></div>
+      <label for="kind">Action type</label><select id="kind"><option value="open_url">Open a website</option><option value="type_text">Type into the focused field</option><option value="press_key">Navigate with a safe key</option></select>
+      <div id="urlField"><label for="url">Website address</label><input id="url" type="url" placeholder="https://example.com" autocomplete="url"></div>
+      <div id="textField" hidden><label for="text">Text to type</label><textarea id="text" rows="4" maxlength="2000" placeholder="Text is typed only after individual approval. It is not saved in receipts."></textarea></div>
+      <div id="keyField" hidden><label for="key">Navigation key</label><select id="key"><option>tab</option><option>escape</option><option>left</option><option>right</option><option>up</option><option>down</option></select></div>
+      <button id="preview" class="primary">Preview action</button>
+    </section>
+    <section class="panel approval" id="approval" hidden aria-labelledby="approvalTitle"><p class="eyebrow">HUMAN AUTHORIZATION REQUIRED</p><h2 id="approvalTitle">Review before execution</h2><p id="summary"></p><div class="warning" id="warning"></div><label class="confirm"><input type="checkbox" id="targetConfirmed"><span>I have checked the target window and understand exactly where this action will occur.</span></label><div class="actions"><button id="approve" class="primary" disabled>Approve this one action</button><button id="cancel" class="secondary">Cancel</button></div><p class="small" id="expiry">Approval expires in 60 seconds.</p></section>
+    <section class="panel"><div class="section-head"><div><p class="eyebrow">CONTROL PLANE</p><h2>Safety controls</h2></div><span class="tag">NO AUTONOMY</span></div><p class="sub">Pause invalidates every pending approval and blocks new actions.</p><button id="pause" class="danger">Emergency pause</button><button id="resume" class="secondary" hidden>Resume manually</button><p class="small">Allowed in v0.1: open URL, type text, Tab/Escape/arrow navigation. No clicking, submitting, shell commands, file deletion, payments, messaging, or account changes.</p></section>
+    <section class="panel"><p class="eyebrow">EVIDENCE</p><h2>Glass Box receipt status</h2><p id="receipt">Receipts are stored locally in <code>~/.u1/desktop-agent/receipts.jsonl</code>. Typed text is excluded; its digest and length are recorded.</p><p class="small">The local SHA-256 chain is tamper-evident only if its head is preserved independently. It is not a digital signature or certified immutable log.</p></section>
+    <footer>U1 Desktop Agent v0.1 · Local execution · No model connected · No telemetry</footer>
+  </main>
+  <script src="/app.js" defer></script>
+</body></html>
