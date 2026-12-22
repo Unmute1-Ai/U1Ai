@@ -1,0 +1,23 @@
+modules:
+  jira:issuePanel:
+    - key: u1-contextos-issue-panel
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: U1 ContextOS
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  function:
+    - key: resolver
+      handler: index.handler
+resources:
+  - key: main
+    path: codegeist/contextos/src/frontend/index.jsx
+permissions:
+  scopes:
+    - read:jira-work
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
