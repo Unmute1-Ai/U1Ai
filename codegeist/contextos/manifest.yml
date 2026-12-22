@@ -12,7 +12,7 @@ modules:
       handler: index.handler
 resources:
   - key: main
-    path: codegeist/contextos/src/frontend/index.jsx
+    path: src/frontend/index.jsx
 permissions:
   scopes:
     - read:jira-work
