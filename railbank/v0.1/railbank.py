@@ -253,6 +253,15 @@ class RailBank:
         if asset["status"] != "OPEN" or customer["status"] != "OPEN":
             raise StateError("funding account is not open")
         key=self._key(operator_key_id,proposer_id,"OPERATOR")
+        prior=self.db.execute("SELECT * FROM funding_evidence WHERE idempotency_key=?",(idempotency_key,)).fetchone()
+        if prior:
+            same=(prior["proposer_id"]==proposer_id and prior["asset_account"]==asset_account
+              and prior["customer_account"]==customer_account and prior["amount_minor"]==amount_minor
+              and prior["denomination"]==denomination and prior["evidence_type"]==evidence_type
+              and prior["external_reference"]==external_reference and prior["evidence_sha256"]==evidence_sha256
+              and prior["operator_key_id"]==operator_key_id)
+            if not same: raise IntegrityError("Funding idempotency key reused with different evidence")
+            return prior["funding_id"]
         funding_id="urn:uuid:"+str(uuid.uuid4())
         payload={"version":"u1r/funding-1","funding_id":funding_id,"idempotency_key":idempotency_key,
           "proposer_id":proposer_id,"asset_account":asset_account,"customer_account":customer_account,
