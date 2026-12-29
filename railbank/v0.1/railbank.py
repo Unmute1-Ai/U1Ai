@@ -271,11 +271,14 @@ class RailBank:
         signature=sign_payload(operator_private_key_b64,payload)
         verify_payload(key["public_key"],payload,signature)
         with self.db:
-            prior=self.db.execute("SELECT funding_id,payload_json,operator_signature FROM funding_evidence WHERE idempotency_key=?",(idempotency_key,)).fetchone()
-            encoded=canonical_bytes(payload).decode()
+            prior=self.db.execute("SELECT * FROM funding_evidence WHERE idempotency_key=?",(idempotency_key,)).fetchone()
             if prior:
-                if prior["payload_json"] != encoded or prior["operator_signature"] != signature:
-                    raise IntegrityError("Funding idempotency key reused with different evidence")
+                same=(prior["proposer_id"]==proposer_id and prior["asset_account"]==asset_account
+                  and prior["customer_account"]==customer_account and prior["amount_minor"]==amount_minor
+                  and prior["denomination"]==denomination and prior["evidence_type"]==evidence_type
+                  and prior["external_reference"]==external_reference and prior["evidence_sha256"]==evidence_sha256
+                  and prior["operator_key_id"]==operator_key_id)
+                if not same: raise IntegrityError("Funding idempotency key reused with different evidence")
                 return prior["funding_id"]
             self.db.execute("""INSERT INTO funding_evidence(
               funding_id,idempotency_key,proposer_id,asset_account,customer_account,amount_minor,
