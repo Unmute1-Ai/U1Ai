@@ -78,7 +78,7 @@ class RailBank:
           account_id TEXT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('DEBIT','CREDIT')),
           amount_minor INTEGER NOT NULL CHECK(amount_minor>0), denomination TEXT NOT NULL,
           previous_hash TEXT NOT NULL, entry_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
-          FOREIGN KEY(instruction_id) REFERENCES instructions(instruction_id), FOREIGN KEY(account_id) REFERENCES accounts(account_id));
+          FOREIGN KEY(account_id) REFERENCES accounts(account_id));
         CREATE TABLE IF NOT EXISTS external_evidence(
           evidence_id TEXT PRIMARY KEY, instruction_id TEXT NOT NULL, evidence_type TEXT NOT NULL,
           reference TEXT NOT NULL, verified_by TEXT NOT NULL, verified_at TEXT NOT NULL,
@@ -97,8 +97,30 @@ class RailBank:
           FOREIGN KEY(auditor_key_id) REFERENCES keys(key_id));
         CREATE TRIGGER IF NOT EXISTS journal_no_update BEFORE UPDATE ON journal BEGIN SELECT RAISE(ABORT,'journal is append-only'); END;
         CREATE TRIGGER IF NOT EXISTS journal_no_delete BEFORE DELETE ON journal BEGIN SELECT RAISE(ABORT,'journal is append-only'); END;
-        PRAGMA user_version=1;
+        PRAGMA user_version=2;
         """)
+        # Journal source IDs now cover both payment instructions and funding records.
+        # Migrate older SQLite files without discarding existing journal rows.
+        journal_fks=self.db.execute("PRAGMA foreign_key_list(journal)").fetchall()
+        if any(row["from"] == "instruction_id" for row in journal_fks):
+            self.db.execute("PRAGMA foreign_keys=OFF")
+            self.db.executescript("""
+              DROP TRIGGER IF EXISTS journal_no_update;
+              DROP TRIGGER IF EXISTS journal_no_delete;
+              ALTER TABLE journal RENAME TO journal_legacy;
+              CREATE TABLE journal(
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT NOT NULL UNIQUE,
+                instruction_id TEXT NOT NULL, account_id TEXT NOT NULL,
+                direction TEXT NOT NULL CHECK(direction IN ('DEBIT','CREDIT')),
+                amount_minor INTEGER NOT NULL CHECK(amount_minor>0), denomination TEXT NOT NULL,
+                previous_hash TEXT NOT NULL, entry_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
+                FOREIGN KEY(account_id) REFERENCES accounts(account_id));
+              INSERT INTO journal SELECT * FROM journal_legacy ORDER BY sequence;
+              DROP TABLE journal_legacy;
+              CREATE TRIGGER journal_no_update BEFORE UPDATE ON journal BEGIN SELECT RAISE(ABORT,'journal is append-only'); END;
+              CREATE TRIGGER journal_no_delete BEFORE DELETE ON journal BEGIN SELECT RAISE(ABORT,'journal is append-only'); END;
+            """)
+            self.db.execute("PRAGMA foreign_keys=ON")
 
     def create_account(self, account_id: str, owner_id: str, denomination: str, account_kind: str="CUSTOMER"):
         if not all([account_id, owner_id, denomination]): raise ValueError("account fields required")
