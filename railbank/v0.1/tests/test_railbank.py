@@ -1,0 +1,185 @@
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from railbank import (
+    AuthorizationError, InsufficientFunds, IntegrityError, RailBank,
+    StateError, new_keypair,
+)
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    rb = RailBank(tmp_path / "test.sqlite3")
+    payer_private, payer_public = new_keypair()
+    accept_private, accept_public = new_keypair()
+    rb.create_account("payer", "alice", "USD_AGREED_VALUE")
+    rb.create_account("payee", "bob", "USD_AGREED_VALUE")
+    rb.register_key("payer-key", "alice", "PAYER", payer_public)
+    rb.register_key("accept-key", "bob", "PAYEE_ACCEPTOR", accept_public)
+    yield rb, payer_private, accept_private
+    rb.close()
+
+
+def make_signed(rb, payer_private, **overrides):
+    args = dict(
+        idempotency_key="idem-1", obligor_id="org", payer_id="alice",
+        debit_account="payer", payee_id="bob", credit_account="payee",
+        amount_minor=2500, denomination="USD_AGREED_VALUE", nonce=1,
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        payer_key_id="payer-key", payer_private_key_b64=payer_private,
+    )
+    args.update(overrides)
+    return rb.make_instruction(**args)
+
+
+def test_signature_verifies_and_tampering_is_rejected(ledger):
+    rb, payer_private, _ = ledger
+    signed = make_signed(rb, payer_private)
+    signed["payload"]["amount_minor"] = 999999
+    with pytest.raises(IntegrityError):
+        rb.submit_instruction(signed)
+
+
+def test_owner_role_mismatch_is_rejected(ledger):
+    rb, payer_private, _ = ledger
+    rb.register_key("wrong-role", "alice", "OPERATOR", new_keypair()[1])
+    with pytest.raises(AuthorizationError):
+        make_signed(rb, payer_private, payer_key_id="wrong-role")
+
+
+def test_revoked_key_is_rejected(ledger):
+    rb, payer_private, _ = ledger
+    rb.revoke_key("payer-key")
+    with pytest.raises(AuthorizationError):
+        make_signed(rb, payer_private)
+
+
+def test_exact_idempotent_retry_returns_same_instruction(ledger):
+    rb, payer_private, _ = ledger
+    signed = make_signed(rb, payer_private)
+    first = rb.submit_instruction(signed)
+    assert rb.submit_instruction(signed) == first
+
+
+def test_reused_idempotency_key_with_different_payload_is_rejected(ledger):
+    rb, payer_private, _ = ledger
+    rb.submit_instruction(make_signed(rb, payer_private))
+    altered = make_signed(
+        rb, payer_private, idempotency_key="idem-1", nonce=2, amount_minor=2501
+    )
+    with pytest.raises(IntegrityError):
+        rb.submit_instruction(altered)
+
+
+def test_replayed_nonce_is_rejected(ledger):
+    rb, payer_private, _ = ledger
+    rb.submit_instruction(make_signed(rb, payer_private))
+    second = make_signed(
+        rb, payer_private, idempotency_key="idem-2", nonce=1
+    )
+    with pytest.raises(Exception):
+        rb.submit_instruction(second)
+
+
+def test_expired_instruction_is_rejected(ledger):
+    rb, payer_private, _ = ledger
+    expired = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    with pytest.raises(StateError):
+        rb.submit_instruction(make_signed(rb, payer_private, expires_at=expired))
+
+
+def test_denomination_mismatch_is_rejected_before_signing(ledger):
+    rb, payer_private, _ = ledger
+    with pytest.raises(ValueError, match="denomination mismatch"):
+        make_signed(rb, payer_private, denomination="USD")
+
+
+def test_internal_settlement_fails_closed_without_funded_balance(ledger):
+    rb, payer_private, accept_private = ledger
+    instruction_id = rb.submit_instruction(make_signed(rb, payer_private))
+    with pytest.raises(InsufficientFunds):
+        rb.accept_and_settle_internal(instruction_id, "accept-key", accept_private)
+    assert rb.receipt(instruction_id)["status"] == "PENDING_ACCEPTANCE"
+    assert rb.verify_journal()["entries"] == 0
+
+
+def test_external_settlement_is_never_implied(ledger):
+    rb, payer_private, _ = ledger
+    instruction_id = rb.submit_instruction(make_signed(rb, payer_private))
+    receipt = rb.receipt(instruction_id)
+    assert receipt["external_settlement_status"] == "NOT_INITIATED"
+    assert receipt["external_receipt_verified"] is False
+
+
+def test_empty_journal_verifies(ledger):
+    rb, _, _ = ledger
+    assert rb.verify_journal() == {"valid": True, "entries": 0, "head": "0" * 64}
+
+
+def funding_setup(rb):
+    operator_private, operator_public = new_keypair()
+    auditor_private, auditor_public = new_keypair()
+    rb.create_account("reserve-asset", "treasury", "USD", account_kind="ASSET")
+    rb.create_account("funded-customer", "alice", "USD")
+    rb.register_key("operator-key", "ops", "OPERATOR", operator_public)
+    rb.register_key("auditor-key", "audit", "AUDITOR", auditor_public)
+    return operator_private, auditor_private
+
+
+def propose_sample_funding(rb, operator_private):
+    return rb.propose_funding(
+        idempotency_key="funding-idem-1", proposer_id="ops",
+        asset_account="reserve-asset", customer_account="funded-customer",
+        amount_minor=10000, denomination="USD", evidence_type="BANK_STATEMENT",
+        external_reference="provider-reference-123",
+        evidence_sha256="a" * 64, operator_key_id="operator-key",
+        operator_private_key_b64=operator_private,
+    )
+
+
+def test_funding_proposal_does_not_post_before_auditor_approval(ledger):
+    rb, _, _ = ledger
+    operator_private, _ = funding_setup(rb)
+    funding_id = propose_sample_funding(rb, operator_private)
+    assert rb.funding_receipt(funding_id)["status"] == "PENDING_REVIEW"
+    assert rb.balance("funded-customer", "USD") == 0
+    assert rb.verify_journal()["entries"] == 0
+
+
+def test_dual_control_funding_posts_balanced_internal_entries(ledger):
+    rb, _, _ = ledger
+    operator_private, auditor_private = funding_setup(rb)
+    funding_id = propose_sample_funding(rb, operator_private)
+    receipt = rb.approve_funding(funding_id, "audit", "auditor-key", auditor_private)
+    assert receipt["status"] == "VERIFIED_POSTED"
+    assert receipt["internal_posted"] is True
+    assert receipt["external_cash_verified"] is False
+    assert rb.balance("reserve-asset", "USD") == 10000
+    assert rb.balance("funded-customer", "USD") == 10000
+    assert rb.verify_journal()["entries"] == 2
+
+
+def test_funding_proposer_cannot_approve_own_evidence(ledger):
+    rb, _, _ = ledger
+    operator_private, _ = funding_setup(rb)
+    funding_id = propose_sample_funding(rb, operator_private)
+    rb.register_key("self-auditor-key", "ops", "AUDITOR", new_keypair()[1])
+    with pytest.raises(AuthorizationError, match="cannot approve"):
+        rb.approve_funding(funding_id, "ops", "self-auditor-key", new_keypair()[0])
+    assert rb.funding_receipt(funding_id)["status"] == "PENDING_REVIEW"
+
+
+def test_funding_proposal_idempotency_and_conflict(ledger):
+    rb, _, _ = ledger
+    operator_private, _ = funding_setup(rb)
+    first = propose_sample_funding(rb, operator_private)
+    assert propose_sample_funding(rb, operator_private) == first
+    with pytest.raises(IntegrityError):
+        rb.propose_funding(
+            idempotency_key="funding-idem-1", proposer_id="ops",
+            asset_account="reserve-asset", customer_account="funded-customer",
+            amount_minor=10001, denomination="USD", evidence_type="BANK_STATEMENT",
+            external_reference="provider-reference-123", evidence_sha256="a" * 64,
+            operator_key_id="operator-key", operator_private_key_b64=operator_private,
+        )

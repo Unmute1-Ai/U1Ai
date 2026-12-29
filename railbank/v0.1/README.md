@@ -1,0 +1,37 @@
+# U1 RailBank Core
+
+**Version:** 0.1.0 · **Status:** engineering foundation, not authorized for live customer funds.
+
+U1 RailBank is being built as a real-value financial system. This first code slice establishes signed payment instructions, owner/role-bound keys, denomination isolation, replay protection, an append-only hash-chained double-entry journal, and explicit separation between internal posting and external settlement.
+
+## What this release does
+- Ed25519-signed instructions using canonical JSON and a domain-separated signing context.
+- Distinguishes contractual obligor, payer, debit account, payee, and credit account.
+- Enforces account ownership and exact denomination matching. No implicit FX or conversion.
+- Requires a separate payee acceptance signature before internal posting.
+- Enforces idempotency keys, per-payer nonces, expiry, and key revocation.
+- Posts balanced debit/credit journal entries atomically in SQLite.\n- Adds a dual-control funding-evidence workflow: an operator proposes a funding record, a different auditor key approves it, and only then are internal asset/customer ledger entries posted. Asset accounts use debit-normal balances; customer accounts use credit-normal balances.\n- Preserves journal history when migrating the earlier SQLite journal schema to allow both instruction and funding source IDs.
+- Verifies a SHA-256 hash chain and transaction balance.
+- Explicitly reports `external_settlement_status=NOT_INITIATED` and `external_receipt_verified=false`.
+
+## What it does not do
+No bank connectivity, custody, ACH, RTP, FedNow, card processing, deposits, withdrawals, lending, money transmission, regulatory approval, or external money movement. Internal balances are not proof of cash, reserve assets, enforceable claims, or third-party receipt. Funding evidence hashes and external references are recorded as submitted; the software does not fetch bank statements, authenticate provider APIs, validate signatures issued by a bank, or independently prove that cash exists. `VERIFIED_POSTED` means a distinct configured AUDITOR key approved the submitted evidence and the internal ledger entries were posted. It must never be presented as independently verified bank cash. Do not connect this to live funds until the legal entity, regulated operating model, sponsor bank/payment partners, safeguarding, compliance, security, reconciliation, and independent audit controls are established.
+
+## Run on Windows
+1. Install Python 3.11 or newer.
+2. Open PowerShell in this folder.
+3. Run:
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+py -m pip install -r requirements.txt
+py -m unittest -v
+```
+
+## Critical integration rule
+Existing U1-REC-001 / Standing Mark records must be imported as evidence-bearing records only after their source documents, key ownership, canonical signing bytes, authority, and legal basis are independently checked. This package deliberately does not seed or rewrite the previously stated $25,000 claim or its $5,000 allocation. A migration must preserve original IDs and hashes and mark every unverified field explicitly.
+
+## State model
+`PENDING_ACCEPTANCE -> ACCEPTED -> SETTLED_INTERNAL`
+
+Funding workflow: `PENDING_REVIEW -> VERIFIED_POSTED`. The operator and auditor must be different identities and use separate role-bound keys. Approval creates a balanced debit to an `ASSET` account and credit to a `CUSTOMER` account. The evidence hash is a fingerprint, not proof of authenticity.\n\nExternal settlement is a separate workflow and cannot be inferred from `SETTLED_INTERNAL` or `VERIFIED_POSTED`. A future external adapter must require independent provider/bank confirmation and a verifiable settlement reference before recording external receipt.

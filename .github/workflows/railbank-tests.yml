@@ -1,0 +1,28 @@
+name: RailBank Core Tests
+
+on:
+  push:
+    branches:
+      - railbank-core-v0.1.0
+      - "railbank/**"
+  pull_request:
+    paths:
+      - "railbank/**"
+      - ".github/workflows/railbank-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip pytest cryptography
+      - name: Run RailBank tests
+        working-directory: railbank/v0.1
+        run: python -m pytest -q
