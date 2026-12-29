@@ -115,3 +115,71 @@ def test_external_settlement_is_never_implied(ledger):
 def test_empty_journal_verifies(ledger):
     rb, _, _ = ledger
     assert rb.verify_journal() == {"valid": True, "entries": 0, "head": "0" * 64}
+
+
+def funding_setup(rb):
+    operator_private, operator_public = new_keypair()
+    auditor_private, auditor_public = new_keypair()
+    rb.create_account("reserve-asset", "treasury", "USD", account_kind="ASSET")
+    rb.create_account("funded-customer", "alice", "USD")
+    rb.register_key("operator-key", "ops", "OPERATOR", operator_public)
+    rb.register_key("auditor-key", "audit", "AUDITOR", auditor_public)
+    return operator_private, auditor_private
+
+
+def propose_sample_funding(rb, operator_private):
+    return rb.propose_funding(
+        idempotency_key="funding-idem-1", proposer_id="ops",
+        asset_account="reserve-asset", customer_account="funded-customer",
+        amount_minor=10000, denomination="USD", evidence_type="BANK_STATEMENT",
+        external_reference="provider-reference-123",
+        evidence_sha256="a" * 64, operator_key_id="operator-key",
+        operator_private_key_b64=operator_private,
+    )
+
+
+def test_funding_proposal_does_not_post_before_auditor_approval(ledger):
+    rb, _, _ = ledger
+    operator_private, _ = funding_setup(rb)
+    funding_id = propose_sample_funding(rb, operator_private)
+    assert rb.funding_receipt(funding_id)["status"] == "PENDING_REVIEW"
+    assert rb.balance("funded-customer", "USD") == 0
+    assert rb.verify_journal()["entries"] == 0
+
+
+def test_dual_control_funding_posts_balanced_internal_entries(ledger):
+    rb, _, _ = ledger
+    operator_private, auditor_private = funding_setup(rb)
+    funding_id = propose_sample_funding(rb, operator_private)
+    receipt = rb.approve_funding(funding_id, "audit", "auditor-key", auditor_private)
+    assert receipt["status"] == "VERIFIED_POSTED"
+    assert receipt["internal_posted"] is True
+    assert receipt["external_cash_verified"] is False
+    assert rb.balance("reserve-asset", "USD") == 10000
+    assert rb.balance("funded-customer", "USD") == 10000
+    assert rb.verify_journal()["entries"] == 2
+
+
+def test_funding_proposer_cannot_approve_own_evidence(ledger):
+    rb, _, _ = ledger
+    operator_private, _ = funding_setup(rb)
+    funding_id = propose_sample_funding(rb, operator_private)
+    rb.register_key("self-auditor-key", "ops", "AUDITOR", new_keypair()[1])
+    with pytest.raises(AuthorizationError, match="cannot approve"):
+        rb.approve_funding(funding_id, "ops", "self-auditor-key", new_keypair()[0])
+    assert rb.funding_receipt(funding_id)["status"] == "PENDING_REVIEW"
+
+
+def test_funding_proposal_idempotency_and_conflict(ledger):
+    rb, _, _ = ledger
+    operator_private, _ = funding_setup(rb)
+    first = propose_sample_funding(rb, operator_private)
+    assert propose_sample_funding(rb, operator_private) == first
+    with pytest.raises(IntegrityError):
+        rb.propose_funding(
+            idempotency_key="funding-idem-1", proposer_id="ops",
+            asset_account="reserve-asset", customer_account="funded-customer",
+            amount_minor=10001, denomination="USD", evidence_type="BANK_STATEMENT",
+            external_reference="provider-reference-123", evidence_sha256="a" * 64,
+            operator_key_id="operator-key", operator_private_key_b64=operator_private,
+        )
