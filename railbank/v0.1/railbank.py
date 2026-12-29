@@ -83,6 +83,18 @@ class RailBank:
           evidence_id TEXT PRIMARY KEY, instruction_id TEXT NOT NULL, evidence_type TEXT NOT NULL,
           reference TEXT NOT NULL, verified_by TEXT NOT NULL, verified_at TEXT NOT NULL,
           evidence_hash TEXT NOT NULL, FOREIGN KEY(instruction_id) REFERENCES instructions(instruction_id));
+        CREATE TABLE IF NOT EXISTS funding_evidence(
+          funding_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
+          proposer_id TEXT NOT NULL, approver_id TEXT, asset_account TEXT NOT NULL,
+          customer_account TEXT NOT NULL, amount_minor INTEGER NOT NULL CHECK(amount_minor>0),
+          denomination TEXT NOT NULL, evidence_type TEXT NOT NULL, external_reference TEXT NOT NULL,
+          evidence_sha256 TEXT NOT NULL, proposed_at TEXT NOT NULL, status TEXT NOT NULL,
+          operator_key_id TEXT NOT NULL, operator_signature TEXT NOT NULL,
+          approved_at TEXT, auditor_key_id TEXT, auditor_signature TEXT,
+          FOREIGN KEY(asset_account) REFERENCES accounts(account_id),
+          FOREIGN KEY(customer_account) REFERENCES accounts(account_id),
+          FOREIGN KEY(operator_key_id) REFERENCES keys(key_id),
+          FOREIGN KEY(auditor_key_id) REFERENCES keys(key_id));
         CREATE TRIGGER IF NOT EXISTS journal_no_update BEFORE UPDATE ON journal BEGIN SELECT RAISE(ABORT,'journal is append-only'); END;
         CREATE TRIGGER IF NOT EXISTS journal_no_delete BEFORE DELETE ON journal BEGIN SELECT RAISE(ABORT,'journal is append-only'); END;
         PRAGMA user_version=1;
@@ -176,6 +188,10 @@ class RailBank:
         acct=self.db.execute("SELECT denomination,status FROM accounts WHERE account_id=?",(account_id,)).fetchone()
         if not acct or acct['denomination']!=denomination: raise ValueError("unknown account or denomination mismatch")
         rows=self.db.execute("SELECT direction,amount_minor FROM journal WHERE account_id=?",(account_id,)).fetchall()
+        if acct['status'] != 'OPEN': raise StateError("account is not open")
+        kind=self.db.execute("SELECT account_kind FROM accounts WHERE account_id=?",(account_id,)).fetchone()['account_kind']
+        if kind == "ASSET":
+            return sum(r['amount_minor'] if r['direction']=='DEBIT' else -r['amount_minor'] for r in rows)
         return sum(r['amount_minor'] if r['direction']=='CREDIT' else -r['amount_minor'] for r in rows)
 
     def verify_journal(self) -> dict[str, Any]:
@@ -191,6 +207,98 @@ class RailBank:
             sums={r['direction']:r['n'] for r in totals}
             if sums.get('DEBIT',0)!=sums.get('CREDIT',0): raise IntegrityError("unbalanced journal transaction")
         return {"valid":True,"entries":len(rows),"head":previous}
+
+
+    def propose_funding(self, *, idempotency_key: str, proposer_id: str,
+                        asset_account: str, customer_account: str, amount_minor: int,
+                        denomination: str, evidence_type: str, external_reference: str,
+                        evidence_sha256: str, operator_key_id: str,
+                        operator_private_key_b64: str) -> str:
+        """Record funding evidence for independent review; does not itself verify cash."""
+        if not isinstance(amount_minor, int) or isinstance(amount_minor, bool) or amount_minor <= 0:
+            raise ValueError("amount_minor must be a positive integer")
+        if len(evidence_sha256) != 64 or any(c not in "0123456789abcdef" for c in evidence_sha256):
+            raise ValueError("evidence_sha256 must be a lowercase SHA-256 hex digest")
+        if not all([idempotency_key, proposer_id, evidence_type, external_reference]):
+            raise ValueError("funding evidence fields are required")
+        asset=self.db.execute("SELECT * FROM accounts WHERE account_id=?",(asset_account,)).fetchone()
+        customer=self.db.execute("SELECT * FROM accounts WHERE account_id=?",(customer_account,)).fetchone()
+        if not asset or not customer: raise ValueError("funding accounts must exist")
+        if asset["account_kind"] != "ASSET" or customer["account_kind"] != "CUSTOMER":
+            raise StateError("funding requires an ASSET debit account and CUSTOMER credit account")
+        if asset["denomination"] != denomination or customer["denomination"] != denomination:
+            raise ValueError("denomination mismatch; no implicit conversion")
+        if asset["status"] != "OPEN" or customer["status"] != "OPEN":
+            raise StateError("funding account is not open")
+        key=self._key(operator_key_id,proposer_id,"OPERATOR")
+        funding_id="urn:uuid:"+str(uuid.uuid4())
+        payload={"version":"u1r/funding-1","funding_id":funding_id,"idempotency_key":idempotency_key,
+          "proposer_id":proposer_id,"asset_account":asset_account,"customer_account":customer_account,
+          "amount_minor":amount_minor,"denomination":denomination,"evidence_type":evidence_type,
+          "external_reference":external_reference,"evidence_sha256":evidence_sha256,
+          "proposed_at":utc_now(),"operator_key_id":operator_key_id}
+        signature=sign_payload(operator_private_key_b64,payload)
+        verify_payload(key["public_key"],payload,signature)
+        with self.db:
+            prior=self.db.execute("SELECT funding_id,payload_json,operator_signature FROM funding_evidence WHERE idempotency_key=?",(idempotency_key,)).fetchone()
+            encoded=canonical_bytes(payload).decode()
+            if prior:
+                if prior["payload_json"] != encoded or prior["operator_signature"] != signature:
+                    raise IntegrityError("Funding idempotency key reused with different evidence")
+                return prior["funding_id"]
+            self.db.execute("""INSERT INTO funding_evidence(
+              funding_id,idempotency_key,proposer_id,asset_account,customer_account,amount_minor,
+              denomination,evidence_type,external_reference,evidence_sha256,proposed_at,status,
+              operator_key_id,operator_signature) VALUES(?,?,?,?,?,?,?,?,?,?,?,'PENDING_REVIEW',?,?)""",
+              (funding_id,idempotency_key,proposer_id,asset_account,customer_account,amount_minor,
+               denomination,evidence_type,external_reference,evidence_sha256,payload["proposed_at"],
+               operator_key_id,signature))
+        return funding_id
+
+    def approve_funding(self, funding_id: str, auditor_id: str, auditor_key_id: str,
+                        auditor_private_key_b64: str) -> dict[str, Any]:
+        """Dual-control approval posts internal books; it is not a bank/provider attestation."""
+        with self.db:
+            item=self.db.execute("SELECT * FROM funding_evidence WHERE funding_id=?",(funding_id,)).fetchone()
+            if not item: raise ValueError("funding proposal not found")
+            if item["status"] == "VERIFIED_POSTED":
+                return self.funding_receipt(funding_id)
+            if item["status"] != "PENDING_REVIEW": raise StateError("funding proposal is not pending review")
+            if auditor_id == item["proposer_id"]:
+                raise AuthorizationError("funding proposer cannot approve their own evidence")
+            key=self._key(auditor_key_id,auditor_id,"AUDITOR")
+            approval={"funding_id":funding_id,"auditor_id":auditor_id,"approved_at":utc_now(),
+              "evidence_sha256":item["evidence_sha256"],"operator_signature_sha256":hashlib.sha256(item["operator_signature"].encode()).hexdigest()}
+            signature=sign_payload(auditor_private_key_b64,approval)
+            verify_payload(key["public_key"],approval,signature)
+            self.db.execute("UPDATE funding_evidence SET approver_id=?,approved_at=?,auditor_key_id=?,auditor_signature=?,status='VERIFIED_POSTED' WHERE funding_id=?",
+              (auditor_id,approval["approved_at"],auditor_key_id,signature,funding_id))
+            self._append_funding_entry(funding_id,item["asset_account"],"DEBIT",item["amount_minor"],item["denomination"])
+            self._append_funding_entry(funding_id,item["customer_account"],"CREDIT",item["amount_minor"],item["denomination"])
+        return self.funding_receipt(funding_id)
+
+    def _append_funding_entry(self, funding_id: str, account_id: str, direction: str,
+                              amount: int, denomination: str) -> None:
+        prev=self.db.execute("SELECT entry_hash FROM journal ORDER BY sequence DESC LIMIT 1").fetchone()
+        previous=prev["entry_hash"] if prev else "0"*64
+        entry={"entry_id":str(uuid.uuid4()),"instruction_id":funding_id,"account_id":account_id,
+          "direction":direction,"amount_minor":amount,"denomination":denomination,
+          "previous_hash":previous,"created_at":utc_now()}
+        digest=hashlib.sha256(canonical_bytes(entry)).hexdigest()
+        self.db.execute("INSERT INTO journal(entry_id,instruction_id,account_id,direction,amount_minor,denomination,previous_hash,entry_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+          (entry["entry_id"],funding_id,account_id,direction,amount,denomination,previous,digest,entry["created_at"]))
+
+    def funding_receipt(self, funding_id: str) -> dict[str, Any]:
+        row=self.db.execute("SELECT * FROM funding_evidence WHERE funding_id=?",(funding_id,)).fetchone()
+        if not row: raise ValueError("funding proposal not found")
+        return {"funding_id":funding_id,"status":row["status"],"amount_minor":row["amount_minor"],
+          "denomination":row["denomination"],"asset_account":row["asset_account"],
+          "customer_account":row["customer_account"],"evidence_type":row["evidence_type"],
+          "external_reference":row["external_reference"],"evidence_sha256":row["evidence_sha256"],
+          "proposer_id":row["proposer_id"],"approver_id":row["approver_id"],
+          "internal_posted":row["status"]=="VERIFIED_POSTED",
+          "external_cash_verified":False,
+          "note":"Dual approval records an internal evidence-review decision; it does not independently authenticate the underlying provider record or prove cash availability."}
 
     def receipt(self, instruction_id: str):
         row=self.db.execute("SELECT * FROM instructions WHERE instruction_id=?",(instruction_id,)).fetchone()
