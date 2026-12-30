@@ -294,17 +294,56 @@ class RailBank:
 
     def verify_journal(self) -> dict[str, Any]:
         self.verify_funding_evidence()
-        rows=self.db.execute("SELECT * FROM journal ORDER BY sequence").fetchall(); previous="0"*64
+        rows=self.db.execute("SELECT * FROM journal ORDER BY sequence").fetchall()
+        previous="0"*64
         for row in rows:
             entry={"entry_id":row['entry_id'],"instruction_id":row['instruction_id'],"account_id":row['account_id'],"direction":row['direction'],"amount_minor":row['amount_minor'],"denomination":row['denomination'],"previous_hash":row['previous_hash'],"created_at":row['created_at']}
             digest=hashlib.sha256(canonical_bytes(entry)).hexdigest()
-            if row['previous_hash']!=previous or row['entry_hash']!=digest: raise IntegrityError(f"journal chain failed at sequence {row['sequence']}")
+            if row['previous_hash']!=previous or row['entry_hash']!=digest:
+                raise IntegrityError(f"journal chain failed at sequence {row['sequence']}")
             previous=row['entry_hash']
+
+        sources={}
+        for row in self.db.execute("SELECT * FROM instructions").fetchall():
+            sources[row["instruction_id"]]=("instruction",row)
+        for row in self.db.execute("SELECT * FROM funding_evidence").fetchall():
+            if row["funding_id"] in sources:
+                raise IntegrityError("journal source identifier collision")
+            sources[row["funding_id"]]=("funding",row)
+
+        journal_sources={row["instruction_id"] for row in rows}
+        if not journal_sources.issubset(sources):
+            raise IntegrityError("journal contains an orphan source identifier")
+
+        for source_id,(kind,source) in sources.items():
+            entries=[r for r in rows if r["instruction_id"]==source_id]
+            if kind=="instruction":
+                posted=source["status"]=="SETTLED_INTERNAL"
+                expected=[
+                    (source["debit_account"],"DEBIT",source["amount_minor"],source["denomination"]),
+                    (source["credit_account"],"CREDIT",source["amount_minor"],source["denomination"]),
+                ]
+                if source["status"] not in {"PENDING_ACCEPTANCE","SETTLED_INTERNAL"}:
+                    raise IntegrityError("instruction has an unknown persisted state")
+            else:
+                posted=source["status"] in {"VERIFIED_POSTED","INTERNAL_REVIEW_APPROVED_POSTED"}
+                expected=[
+                    (source["asset_account"],"DEBIT",source["amount_minor"],source["denomination"]),
+                    (source["customer_account"],"CREDIT",source["amount_minor"],source["denomination"]),
+                ]
+                if source["status"] not in {"PENDING_REVIEW","VERIFIED_POSTED","INTERNAL_REVIEW_APPROVED_POSTED"}:
+                    raise IntegrityError("funding evidence has an unknown persisted state")
+            actual=sorted((r["account_id"],r["direction"],r["amount_minor"],r["denomination"]) for r in entries)
+            expected=sorted(expected) if posted else []
+            if actual != expected:
+                raise IntegrityError(f"journal entries do not match source state for {source_id}")
+
         ids=self.db.execute("SELECT DISTINCT instruction_id,denomination FROM journal").fetchall()
         for x in ids:
             totals=self.db.execute("SELECT direction,SUM(amount_minor) n FROM journal WHERE instruction_id=? AND denomination=? GROUP BY direction",(x['instruction_id'],x['denomination'])).fetchall()
             sums={r['direction']:r['n'] for r in totals}
-            if sums.get('DEBIT',0)!=sums.get('CREDIT',0): raise IntegrityError("unbalanced journal transaction")
+            if sums.get('DEBIT',0)!=sums.get('CREDIT',0):
+                raise IntegrityError("unbalanced journal transaction")
         return {"valid":True,"entries":len(rows),"head":previous}
 
 
