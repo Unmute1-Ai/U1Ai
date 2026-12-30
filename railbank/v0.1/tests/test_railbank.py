@@ -86,7 +86,8 @@ def test_replayed_nonce_is_rejected(ledger):
 def test_expired_instruction_is_rejected(ledger):
     rb, payer_private, _ = ledger
     signed = make_signed(rb, payer_private)
-    signed["payload"]["expires_at"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    signed["payload"]["issued_at"] = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    signed["payload"]["expires_at"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
     signed["payer_signature"] = sign_payload(payer_private, signed["payload"])
     with pytest.raises(StateError):
         rb.submit_instruction(signed)
