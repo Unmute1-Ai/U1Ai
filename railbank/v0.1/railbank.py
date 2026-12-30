@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from cryptography.hazmat.primitives import serialization
 from signing_v2 import canonical_bytes_v2, sign_payload_v2, verify_payload_v2, SigningV2Error
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DOMAIN = b"U1-RAILBANK-INSTRUCTION-v1\\x00"
 
 class RailBankError(Exception): pass
