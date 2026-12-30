@@ -1,12 +1,15 @@
 name: RailBank Core Tests
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - railbank-core-v0.1.0
       - "railbank-*"
       - "railbank/**"
   pull_request:
+    branches:
+      - main
     paths:
       - "railbank/**"
       - ".github/workflows/railbank-tests.yml"
