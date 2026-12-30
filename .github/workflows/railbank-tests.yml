@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - railbank-core-v0.1.0
+      - "railbank-*"
       - "railbank/**"
   pull_request:
     paths:
