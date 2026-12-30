@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from railbank import AuthorizationError, IntegrityError, RailBank, StateError, new_keypair
+from railbank import AuthorizationError, IntegrityError, RailBank, StateError, new_keypair, sign_payload
 
 
 @pytest.fixture
@@ -71,9 +71,9 @@ def test_account_ownership_is_rechecked_at_submission(ledger):
 
 def test_naive_expiry_timestamp_is_rejected(ledger):
     rb, payer_private, _ = ledger
-    signed = make_instruction(
-        rb, payer_private, expires_at=(datetime.now() + timedelta(hours=1)).isoformat()
-    )
+    signed = make_instruction(rb, payer_private)
+    signed["payload"]["expires_at"] = (datetime.now() + timedelta(hours=1)).isoformat()
+    signed["payer_signature"] = sign_payload(payer_private, signed["payload"])
     with pytest.raises(IntegrityError, match="timezone"):
         rb.submit_instruction(signed)
 
