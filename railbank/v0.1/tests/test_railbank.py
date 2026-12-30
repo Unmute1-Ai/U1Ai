@@ -279,8 +279,11 @@ def test_legacy_journal_schema_migrates_without_losing_entries(tmp_path):
         );
         INSERT INTO accounts VALUES('legacy-account','legacy-owner','USD','CUSTOMER','OPEN','2026-01-01T00:00:00Z');
         INSERT INTO instructions VALUES('legacy-instruction');
-        INSERT INTO journal VALUES(1,'legacy-entry','legacy-instruction','legacy-account','DEBIT',100,'USD',?,?,'2026-01-01T00:00:00Z');
-    """, ("0" * 64, "a" * 64))
+    """)
+    conn.execute(
+        "INSERT INTO journal VALUES(1,?,?,?,?,?,?,?,?,?)",
+        ("legacy-entry","legacy-instruction","legacy-account","DEBIT",100,"USD","0" * 64,"a" * 64,"2026-01-01T00:00:00Z"),
+    )
     conn.commit()
     conn.close()
 
