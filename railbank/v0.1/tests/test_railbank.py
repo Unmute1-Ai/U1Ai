@@ -4,7 +4,7 @@ import pytest
 
 from railbank import (
     AuthorizationError, InsufficientFunds, IntegrityError, RailBank,
-    StateError, new_keypair,
+    StateError, new_keypair, sign_instruction_payload,
 )
 
 
@@ -152,7 +152,7 @@ def test_dual_control_funding_posts_balanced_internal_entries(ledger):
     operator_private, auditor_private = funding_setup(rb)
     funding_id = propose_sample_funding(rb, operator_private)
     receipt = rb.approve_funding(funding_id, "audit", "auditor-key", auditor_private)
-    assert receipt["status"] == "VERIFIED_POSTED"
+    assert receipt["status"] == "INTERNAL_REVIEW_APPROVED_POSTED"
     assert receipt["internal_posted"] is True
     assert receipt["external_cash_verified"] is False
     assert rb.balance("reserve-asset", "USD") == 10000
@@ -183,3 +183,55 @@ def test_funding_proposal_idempotency_and_conflict(ledger):
             external_reference="provider-reference-123", evidence_sha256="a" * 64,
             operator_key_id="operator-key", operator_private_key_b64=operator_private,
         )
+
+
+def test_u1r2_instruction_and_acceptance_complete_internal_lifecycle(ledger):
+    rb, payer_private, accept_private = ledger
+    operator_private, asset_public = new_keypair()
+    auditor_private, auditor_public = new_keypair()
+    rb.create_account("reserve-v2", "treasury", "USD_AGREED_VALUE", account_kind="ASSET")
+    rb.register_key("operator-v2", "ops", "OPERATOR", asset_public)
+    rb.register_key("auditor-v2", "audit", "AUDITOR", auditor_public)
+    funding_id = rb.propose_funding(
+        idempotency_key="funding-v2", proposer_id="ops", asset_account="reserve-v2",
+        customer_account="payer", amount_minor=5000, denomination="USD_AGREED_VALUE",
+        evidence_type="TEST_FIXTURE", external_reference="fixture-v2",
+        evidence_sha256="b" * 64, operator_key_id="operator-v2",
+        operator_private_key_b64=operator_private,
+    )
+    rb.approve_funding(funding_id, "audit", "auditor-v2", auditor_private)
+    signed = make_signed(rb, payer_private, version="u1r/2", nonce=2)
+    instruction_id = rb.submit_instruction(signed)
+    receipt = rb.accept_and_settle_internal(instruction_id, "accept-key", accept_private)
+    assert receipt["status"] == "SETTLED_INTERNAL"
+    assert receipt["external_settlement_status"] == "NOT_INITIATED"
+    assert rb.verify_journal()["valid"] is True
+
+
+def test_submit_rechecks_signed_account_ownership(ledger):
+    rb, payer_private, _ = ledger
+    signed = make_signed(rb, payer_private)
+    signed["payload"]["payee_id"] = "mallory"
+    signed["payer_signature"] = sign_instruction_payload(payer_private, signed["payload"])
+    with pytest.raises(AuthorizationError, match="ownership mismatch"):
+        rb.submit_instruction(signed)
+
+
+def test_unknown_instruction_version_fails_closed(ledger):
+    rb, payer_private, _ = ledger
+    signed = make_signed(rb, payer_private)
+    signed["payload"]["version"] = "u1r/999"
+    with pytest.raises(IntegrityError):
+        rb.submit_instruction(signed)
+
+
+def test_journal_verifier_rechecks_funding_operator_signature(ledger):
+    rb, _, _ = ledger
+    operator_private, _ = funding_setup(rb)
+    funding_id = propose_sample_funding(rb, operator_private)
+    rb.db.execute(
+        "UPDATE funding_evidence SET operator_signature=? WHERE funding_id=?",
+        ("A" * 88, funding_id),
+    )
+    with pytest.raises(IntegrityError):
+        rb.verify_journal()

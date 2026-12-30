@@ -10,6 +10,7 @@ from typing import Any
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives import serialization
+from signing_v2 import SigningV2Error, sign_payload_v2, verify_payload_v2
 
 SCHEMA_VERSION = 1
 DOMAIN = b"U1-RAILBANK-INSTRUCTION-v1\\x00"
@@ -42,6 +43,30 @@ def verify_payload(public_b64: str, payload: dict[str, Any], signature_b64: str)
             base64.b64decode(signature_b64), DOMAIN + canonical_bytes(payload))
     except (InvalidSignature, ValueError, TypeError) as exc:
         raise IntegrityError("Instruction signature invalid") from exc
+
+def sign_instruction_payload(private_b64: str, payload: dict[str, Any]) -> str:
+    version = payload.get("version")
+    if version == "u1r/1":
+        return sign_payload(private_b64, payload)
+    if version == "u1r/2":
+        try:
+            return sign_payload_v2(private_b64, payload)
+        except SigningV2Error as exc:
+            raise IntegrityError(str(exc)) from exc
+    raise IntegrityError("Unsupported instruction signing version")
+
+def verify_instruction_payload(public_b64: str, payload: dict[str, Any], signature_b64: str) -> None:
+    version = payload.get("version")
+    if version == "u1r/1":
+        verify_payload(public_b64, payload, signature_b64)
+        return
+    if version == "u1r/2":
+        try:
+            verify_payload_v2(public_b64, payload, signature_b64)
+            return
+        except SigningV2Error as exc:
+            raise IntegrityError(str(exc)) from exc
+    raise IntegrityError("Unsupported instruction signing version")
 
 class RailBank:
     def __init__(self, db_path: str | Path = "railbank.sqlite3"):
@@ -144,8 +169,12 @@ class RailBank:
     def make_instruction(self, *, idempotency_key: str, obligor_id: str, payer_id: str,
                          debit_account: str, payee_id: str, credit_account: str,
                          amount_minor: int, denomination: str, nonce: int,
-                         expires_at: str, payer_key_id: str, payer_private_key_b64: str) -> dict[str, Any]:
-        if amount_minor <= 0 or nonce <= 0: raise ValueError("amount and nonce must be positive integers")
+                         expires_at: str, payer_key_id: str, payer_private_key_b64: str,
+                         version: str = "u1r/1") -> dict[str, Any]:
+        if type(amount_minor) is not int or amount_minor <= 0 or type(nonce) is not int or nonce <= 0:
+            raise ValueError("amount and nonce must be positive integers")
+        if version not in {"u1r/1", "u1r/2"}:
+            raise ValueError("unsupported instruction signing version")
         debit=self.db.execute("SELECT * FROM accounts WHERE account_id=?",(debit_account,)).fetchone()
         credit=self.db.execute("SELECT * FROM accounts WHERE account_id=?",(credit_account,)).fetchone()
         if not debit or not credit: raise ValueError("both accounts must exist")
@@ -153,22 +182,43 @@ class RailBank:
         if debit['denomination'] != denomination or credit['denomination'] != denomination: raise ValueError("denomination mismatch; no implicit conversion")
         if debit['status']!='OPEN' or credit['status']!='OPEN': raise StateError("account is not open")
         key=self._key(payer_key_id,payer_id,"PAYER")
-        payload={"version":"u1r/1","instruction_id":"urn:uuid:"+str(uuid.uuid4()),
+        payload={"version":version,"instruction_id":"urn:uuid:"+str(uuid.uuid4()),
           "idempotency_key":idempotency_key,"obligor_id":obligor_id,"payer_id":payer_id,
           "debit_account":debit_account,"payee_id":payee_id,"credit_account":credit_account,
           "amount_minor":amount_minor,"denomination":denomination,"nonce":nonce,
           "issued_at":utc_now(),"expires_at":expires_at,"payer_key_id":payer_key_id}
-        signature=sign_payload(payer_private_key_b64,payload)
-        verify_payload(key['public_key'],payload,signature)
+        signature=sign_instruction_payload(payer_private_key_b64,payload)
+        verify_instruction_payload(key['public_key'],payload,signature)
         return {"payload":payload,"payer_signature":signature}
 
     def submit_instruction(self, signed: dict[str, Any]):
         p=signed['payload']; sig=signed['payer_signature']
         required={"version","instruction_id","idempotency_key","obligor_id","payer_id","debit_account","payee_id","credit_account","amount_minor","denomination","nonce","issued_at","expires_at","payer_key_id"}
-        if set(p)!=required or p['version']!="u1r/1": raise IntegrityError("Unexpected or incomplete signed payload")
-        if datetime.fromisoformat(p['expires_at'].replace('Z','+00:00')) <= datetime.now(timezone.utc): raise StateError("Instruction expired")
+        if set(p)!=required or p['version'] not in {"u1r/1", "u1r/2"}:
+            raise IntegrityError("Unexpected, incomplete, or unsupported signed payload")
+        if type(p["amount_minor"]) is not int or p["amount_minor"] <= 0 or type(p["nonce"]) is not int or p["nonce"] <= 0:
+            raise IntegrityError("Amount and nonce must be positive integers")
+        if not all(isinstance(p[k], str) and p[k] for k in ("instruction_id", "idempotency_key", "obligor_id", "payer_id", "debit_account", "payee_id", "credit_account", "denomination", "issued_at", "expires_at", "payer_key_id")):
+            raise IntegrityError("Signed payload contains missing or invalid identifiers")
+        try:
+            expires = datetime.fromisoformat(p['expires_at'].replace('Z','+00:00'))
+            issued = datetime.fromisoformat(p['issued_at'].replace('Z','+00:00'))
+        except (TypeError, ValueError) as exc:
+            raise IntegrityError("Instruction timestamps must be valid ISO-8601 values") from exc
+        if expires.tzinfo is None or issued.tzinfo is None or expires <= datetime.now(timezone.utc) or expires <= issued:
+            raise StateError("Instruction expired or has invalid timestamp ordering")
         key=self._key(p['payer_key_id'],p['payer_id'],"PAYER")
-        verify_payload(key['public_key'],p,sig)
+        verify_instruction_payload(key['public_key'],p,sig)
+        debit=self.db.execute("SELECT * FROM accounts WHERE account_id=?",(p["debit_account"],)).fetchone()
+        credit=self.db.execute("SELECT * FROM accounts WHERE account_id=?",(p["credit_account"],)).fetchone()
+        if not debit or not credit:
+            raise StateError("Instruction account does not exist")
+        if debit["owner_id"] != p["payer_id"] or credit["owner_id"] != p["payee_id"]:
+            raise AuthorizationError("Signed instruction account ownership mismatch")
+        if debit["denomination"] != p["denomination"] or credit["denomination"] != p["denomination"]:
+            raise IntegrityError("Signed instruction denomination mismatch")
+        if debit["status"] != "OPEN" or credit["status"] != "OPEN":
+            raise StateError("Instruction account is not open")
         with self.db:
             existing=self.db.execute("SELECT instruction_id,payload_json,payer_signature FROM instructions WHERE idempotency_key=?",(p['idempotency_key'],)).fetchone()
             if existing:
@@ -188,9 +238,16 @@ class RailBank:
             if ins['status']!="PENDING_ACCEPTANCE": raise StateError("instruction cannot be accepted from current state")
             if datetime.fromisoformat(ins['expires_at'].replace('Z','+00:00')) <= datetime.now(timezone.utc): raise StateError("instruction expired")
             k=self._key(acceptor_key_id,ins['payee_id'],"PAYEE_ACCEPTOR")
+            instruction_payload=json.loads(ins["payload_json"])
             acceptance={"instruction_id":instruction_id,"accepted_by":ins['payee_id'],"accepted_at":utc_now(),"payer_signature_sha256":hashlib.sha256(ins['payer_signature'].encode()).hexdigest()}
-            accept_sig=sign_payload(acceptor_private_key_b64,acceptance)
-            verify_payload(k['public_key'],acceptance,accept_sig)
+            if instruction_payload["version"] == "u1r/1":
+                # Preserve the historical u1r/1 acceptance payload byte-for-byte.
+                accept_sig=sign_payload(acceptor_private_key_b64,acceptance)
+                verify_payload(k['public_key'],acceptance,accept_sig)
+            else:
+                acceptance={"version":"u1r/2",**acceptance}
+                accept_sig=sign_instruction_payload(acceptor_private_key_b64,acceptance)
+                verify_instruction_payload(k['public_key'],acceptance,accept_sig)
             debit=self.balance(ins['debit_account'],ins['denomination'])
             if debit < ins['amount_minor']: raise InsufficientFunds("Insufficient internally recorded available balance")
             self.db.execute("UPDATE instructions SET status='ACCEPTED',accepted_at=?,accepted_by_key_id=?,acceptance_signature=? WHERE instruction_id=?",(acceptance['accepted_at'],acceptor_key_id,accept_sig,instruction_id))
@@ -228,6 +285,42 @@ class RailBank:
             totals=self.db.execute("SELECT direction,SUM(amount_minor) n FROM journal WHERE instruction_id=? AND denomination=? GROUP BY direction",(x['instruction_id'],x['denomination'])).fetchall()
             sums={r['direction']:r['n'] for r in totals}
             if sums.get('DEBIT',0)!=sums.get('CREDIT',0): raise IntegrityError("unbalanced journal transaction")
+        # Re-verify funding proposal and approval signatures from their persisted source fields.
+        funding_rows=self.db.execute("SELECT * FROM funding_evidence ORDER BY proposed_at,funding_id").fetchall()
+        for item in funding_rows:
+            operator=self.db.execute("SELECT * FROM keys WHERE key_id=?",(item["operator_key_id"],)).fetchone()
+            if not operator or operator["owner_id"] != item["proposer_id"] or operator["role"] != "OPERATOR":
+                raise IntegrityError("funding operator key ownership/role record is invalid")
+            proposal={"version":"u1r/funding-1","funding_id":item["funding_id"],
+              "idempotency_key":item["idempotency_key"],"proposer_id":item["proposer_id"],
+              "asset_account":item["asset_account"],"customer_account":item["customer_account"],
+              "amount_minor":item["amount_minor"],"denomination":item["denomination"],
+              "evidence_type":item["evidence_type"],"external_reference":item["external_reference"],
+              "evidence_sha256":item["evidence_sha256"],"proposed_at":item["proposed_at"],
+              "operator_key_id":item["operator_key_id"]}
+            verify_payload(operator["public_key"],proposal,item["operator_signature"])
+            funding_entries=self.db.execute("SELECT * FROM journal WHERE instruction_id=?",(item["funding_id"],)).fetchall()
+            if item["status"] == "PENDING_REVIEW":
+                if funding_entries:
+                    raise IntegrityError("pending funding proposal has journal entries")
+                continue
+            if item["status"] != "INTERNAL_REVIEW_APPROVED_POSTED":
+                raise IntegrityError("unknown funding evidence state")
+            auditor=self.db.execute("SELECT * FROM keys WHERE key_id=?",(item["auditor_key_id"],)).fetchone()
+            if (not auditor or auditor["owner_id"] != item["approver_id"] or auditor["role"] != "AUDITOR"
+                or item["approver_id"] == item["proposer_id"]):
+                raise IntegrityError("funding auditor key ownership/role record is invalid")
+            approval={"funding_id":item["funding_id"],"auditor_id":item["approver_id"],
+              "approved_at":item["approved_at"],"evidence_sha256":item["evidence_sha256"],
+              "operator_signature_sha256":hashlib.sha256(item["operator_signature"].encode()).hexdigest()}
+            verify_payload(auditor["public_key"],approval,item["auditor_signature"])
+            if len(funding_entries) != 2:
+                raise IntegrityError("approved funding must have exactly two journal entries")
+            expected={(item["asset_account"],"DEBIT"),(item["customer_account"],"CREDIT")}
+            actual={(entry["account_id"],entry["direction"]) for entry in funding_entries}
+            if actual != expected or any(entry["amount_minor"] != item["amount_minor"] or entry["denomination"] != item["denomination"] for entry in funding_entries):
+                raise IntegrityError("funding journal entries do not match approved evidence")
+
         return {"valid":True,"entries":len(rows),"head":previous}
 
 
@@ -295,7 +388,7 @@ class RailBank:
         with self.db:
             item=self.db.execute("SELECT * FROM funding_evidence WHERE funding_id=?",(funding_id,)).fetchone()
             if not item: raise ValueError("funding proposal not found")
-            if item["status"] == "VERIFIED_POSTED":
+            if item["status"] == "INTERNAL_REVIEW_APPROVED_POSTED":
                 return self.funding_receipt(funding_id)
             if item["status"] != "PENDING_REVIEW": raise StateError("funding proposal is not pending review")
             if auditor_id == item["proposer_id"]:
@@ -305,7 +398,7 @@ class RailBank:
               "evidence_sha256":item["evidence_sha256"],"operator_signature_sha256":hashlib.sha256(item["operator_signature"].encode()).hexdigest()}
             signature=sign_payload(auditor_private_key_b64,approval)
             verify_payload(key["public_key"],approval,signature)
-            self.db.execute("UPDATE funding_evidence SET approver_id=?,approved_at=?,auditor_key_id=?,auditor_signature=?,status='VERIFIED_POSTED' WHERE funding_id=?",
+            self.db.execute("UPDATE funding_evidence SET approver_id=?,approved_at=?,auditor_key_id=?,auditor_signature=?,status='INTERNAL_REVIEW_APPROVED_POSTED' WHERE funding_id=?",
               (auditor_id,approval["approved_at"],auditor_key_id,signature,funding_id))
             self._append_funding_entry(funding_id,item["asset_account"],"DEBIT",item["amount_minor"],item["denomination"])
             self._append_funding_entry(funding_id,item["customer_account"],"CREDIT",item["amount_minor"],item["denomination"])
@@ -330,7 +423,7 @@ class RailBank:
           "customer_account":row["customer_account"],"evidence_type":row["evidence_type"],
           "external_reference":row["external_reference"],"evidence_sha256":row["evidence_sha256"],
           "proposer_id":row["proposer_id"],"approver_id":row["approver_id"],
-          "internal_posted":row["status"]=="VERIFIED_POSTED",
+          "internal_posted":row["status"]=="INTERNAL_REVIEW_APPROVED_POSTED",
           "external_cash_verified":False,
           "note":"Dual approval records an internal evidence-review decision; it does not independently authenticate the underlying provider record or prove cash availability."}
 
