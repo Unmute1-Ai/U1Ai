@@ -197,3 +197,33 @@ def test_funding_proposal_idempotency_and_conflict(ledger):
             external_reference="provider-reference-123", evidence_sha256="a" * 64,
             operator_key_id="operator-key", operator_private_key_b64=operator_private,
         )
+
+
+
+def test_accounts_and_keys_persist_across_reopen(ledger):
+    rb, _, _ = ledger
+    path = rb.db_path
+    rb.close()
+    reopened = RailBank(path)
+    try:
+        assert reopened.db.execute("SELECT owner_id FROM accounts WHERE account_id='payer'").fetchone()["owner_id"] == "alice"
+        assert reopened.db.execute("SELECT owner_id FROM keys WHERE key_id='payer-key'").fetchone()["owner_id"] == "alice"
+    finally:
+        reopened.close()
+
+
+def test_unsupported_account_kind_is_rejected(ledger):
+    rb, _, _ = ledger
+    with pytest.raises(ValueError, match="supports only"):
+        rb.create_account("income", "org", "USD", account_kind="REVENUE")
+
+
+def test_funding_evidence_cannot_be_deleted_or_rewritten(ledger):
+    rb, _, _ = ledger
+    operator_private, auditor_private = funding_setup(rb)
+    funding_id = propose_sample_funding(rb, operator_private)
+    rb.approve_funding(funding_id, "audit", "auditor-key", auditor_private)
+    with pytest.raises(Exception, match="append-only"):
+        rb.db.execute("DELETE FROM funding_evidence WHERE funding_id=?", (funding_id,))
+    with pytest.raises(Exception, match="immutable"):
+        rb.db.execute("UPDATE funding_evidence SET evidence_sha256=? WHERE funding_id=?", ("b" * 64, funding_id))
