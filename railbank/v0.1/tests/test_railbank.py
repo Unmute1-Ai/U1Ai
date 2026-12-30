@@ -168,6 +168,7 @@ def test_funding_signature_tampering_is_detected_by_audit(ledger):
     operator_private, auditor_private = funding_setup(rb)
     funding_id = propose_sample_funding(rb, operator_private)
     rb.approve_funding(funding_id, "audit", "auditor-key", auditor_private)
+    rb.db.execute("DROP TRIGGER funding_approval_once")
     rb.db.execute(
         "UPDATE funding_evidence SET auditor_signature=? WHERE funding_id=?",
         ("AAAA", funding_id),
