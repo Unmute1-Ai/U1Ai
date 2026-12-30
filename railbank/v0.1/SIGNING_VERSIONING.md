@@ -15,3 +15,6 @@ New `u1r/2` payloads use `U1-RAILBANK-INSTRUCTION-v2\x00`, where the final byte 
 5. A version change does not establish payer identity, key ownership, legal authority, asset backing, or external settlement.
 
 The versioned instruction lifecycle now dispatches issuance, verification, and payee acceptance by the signed payload version. `u1r/1` retains the historical acceptance payload and domain bytes. `u1r/2` uses the NUL-byte domain separator for both payer instruction and payee acceptance signatures. Unknown versions fail closed. Tests cover the v2 lifecycle and submit-time account authorization. This is still an internal ledger protocol, not external settlement.
+
+
+The v0.2 branch includes a journal-audit path that rechecks stored funding proposal and auditor signatures against the registered public keys before reporting the journal as valid.
