@@ -5,13 +5,15 @@
 U1 RailBank is being built as a real-value financial system. This first code slice establishes signed payment instructions, owner/role-bound keys, denomination isolation, replay protection, an append-only hash-chained double-entry journal, and explicit separation between internal posting and external settlement.
 
 ## What this release does
-- Ed25519-signed instructions using canonical JSON and version-specific domain separation. New instruction issuance can explicitly select `u1r/2`; historical `u1r/1` remains supported without rewriting signatures.
+- Ed25519-signed instructions using canonical JSON and version-specific domain separation. New instruction issuance defaults to `u1r/2`; `u1r/1` remains available only for explicit legacy compatibility without rewriting historical signatures.
 - Distinguishes contractual obligor, payer, debit account, payee, and credit account.
-- Enforces account ownership and exact denomination matching. No implicit FX or conversion.
+- Enforces account ownership and exact denomination matching. No implicit FX or conversion. v0.2 payment transfers are restricted to CUSTOMER accounts until other account-type posting rules are formally defined.
 - Requires a separate payee acceptance signature before internal posting.
 - Enforces idempotency keys, per-payer nonces, expiry, and key revocation.
 - Posts balanced debit/credit journal entries atomically in SQLite.
-- Adds a dual-control funding-evidence workflow: an operator proposes a funding record, a different auditor key approves it, and only then are internal asset/customer ledger entries posted. Asset accounts use debit-normal balances; customer accounts use credit-normal balances.
+- Adds a dual-control funding-evidence workflow: an operator proposes a funding record, a different auditor key approves it, and only then are internal asset/customer ledger entries posted. Funding signatures use a separate `u1r/funding/2` domain and version; historical `u1r/funding-1` signatures remain verifiable. Asset accounts use debit-normal balances; customer accounts use credit-normal balances.
+- Commits account creation, key registration, and key revocation transactionally so configuration survives process restarts.
+- Protects funding proposal evidence from mutation/deletion and verifies every journal entry against its originating instruction or funding record.
 - Preserves journal history when migrating the earlier SQLite journal schema to allow both instruction and funding source IDs.
 - Verifies a SHA-256 hash chain and transaction balance.
 - Explicitly reports `external_settlement_status=NOT_INITIATED` and `external_receipt_verified=false`.
