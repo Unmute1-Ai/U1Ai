@@ -10,6 +10,7 @@ from typing import Any
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives import serialization
+from signing_v2 import SigningV2Error, sign_payload_v2, verify_payload_v2
 
 SCHEMA_VERSION = 1
 DOMAIN = b"U1-RAILBANK-INSTRUCTION-v1\\x00"
@@ -42,6 +43,30 @@ def verify_payload(public_b64: str, payload: dict[str, Any], signature_b64: str)
             base64.b64decode(signature_b64), DOMAIN + canonical_bytes(payload))
     except (InvalidSignature, ValueError, TypeError) as exc:
         raise IntegrityError("Instruction signature invalid") from exc
+
+def sign_instruction_payload(private_b64: str, payload: dict[str, Any]) -> str:
+    version = payload.get("version")
+    if version == "u1r/1":
+        return sign_payload(private_b64, payload)
+    if version == "u1r/2":
+        try:
+            return sign_payload_v2(private_b64, payload)
+        except SigningV2Error as exc:
+            raise IntegrityError(str(exc)) from exc
+    raise IntegrityError("Unsupported instruction signing version")
+
+def verify_instruction_payload(public_b64: str, payload: dict[str, Any], signature_b64: str) -> None:
+    version = payload.get("version")
+    if version == "u1r/1":
+        verify_payload(public_b64, payload, signature_b64)
+        return
+    if version == "u1r/2":
+        try:
+            verify_payload_v2(public_b64, payload, signature_b64)
+            return
+        except SigningV2Error as exc:
+            raise IntegrityError(str(exc)) from exc
+    raise IntegrityError("Unsupported instruction signing version")
 
 class RailBank:
     def __init__(self, db_path: str | Path = "railbank.sqlite3"):
@@ -144,8 +169,12 @@ class RailBank:
     def make_instruction(self, *, idempotency_key: str, obligor_id: str, payer_id: str,
                          debit_account: str, payee_id: str, credit_account: str,
                          amount_minor: int, denomination: str, nonce: int,
-                         expires_at: str, payer_key_id: str, payer_private_key_b64: str) -> dict[str, Any]:
-        if amount_minor <= 0 or nonce <= 0: raise ValueError("amount and nonce must be positive integers")
+                         expires_at: str, payer_key_id: str, payer_private_key_b64: str,
+                         version: str = "u1r/1") -> dict[str, Any]:
+        if type(amount_minor) is not int or amount_minor <= 0 or type(nonce) is not int or nonce <= 0:
+            raise ValueError("amount and nonce must be positive integers")
+        if version not in {"u1r/1", "u1r/2"}:
+            raise ValueError("unsupported instruction signing version")
         debit=self.db.execute("SELECT * FROM accounts WHERE account_id=?",(debit_account,)).fetchone()
         credit=self.db.execute("SELECT * FROM accounts WHERE account_id=?",(credit_account,)).fetchone()
         if not debit or not credit: raise ValueError("both accounts must exist")
@@ -153,22 +182,43 @@ class RailBank:
         if debit['denomination'] != denomination or credit['denomination'] != denomination: raise ValueError("denomination mismatch; no implicit conversion")
         if debit['status']!='OPEN' or credit['status']!='OPEN': raise StateError("account is not open")
         key=self._key(payer_key_id,payer_id,"PAYER")
-        payload={"version":"u1r/1","instruction_id":"urn:uuid:"+str(uuid.uuid4()),
+        payload={"version":version,"instruction_id":"urn:uuid:"+str(uuid.uuid4()),
           "idempotency_key":idempotency_key,"obligor_id":obligor_id,"payer_id":payer_id,
           "debit_account":debit_account,"payee_id":payee_id,"credit_account":credit_account,
           "amount_minor":amount_minor,"denomination":denomination,"nonce":nonce,
           "issued_at":utc_now(),"expires_at":expires_at,"payer_key_id":payer_key_id}
-        signature=sign_payload(payer_private_key_b64,payload)
-        verify_payload(key['public_key'],payload,signature)
+        signature=sign_instruction_payload(payer_private_key_b64,payload)
+        verify_instruction_payload(key['public_key'],payload,signature)
         return {"payload":payload,"payer_signature":signature}
 
     def submit_instruction(self, signed: dict[str, Any]):
         p=signed['payload']; sig=signed['payer_signature']
         required={"version","instruction_id","idempotency_key","obligor_id","payer_id","debit_account","payee_id","credit_account","amount_minor","denomination","nonce","issued_at","expires_at","payer_key_id"}
-        if set(p)!=required or p['version']!="u1r/1": raise IntegrityError("Unexpected or incomplete signed payload")
-        if datetime.fromisoformat(p['expires_at'].replace('Z','+00:00')) <= datetime.now(timezone.utc): raise StateError("Instruction expired")
+        if set(p)!=required or p['version'] not in {"u1r/1", "u1r/2"}:
+            raise IntegrityError("Unexpected, incomplete, or unsupported signed payload")
+        if type(p["amount_minor"]) is not int or p["amount_minor"] <= 0 or type(p["nonce"]) is not int or p["nonce"] <= 0:
+            raise IntegrityError("Amount and nonce must be positive integers")
+        if not all(isinstance(p[k], str) and p[k] for k in ("instruction_id", "idempotency_key", "obligor_id", "payer_id", "debit_account", "payee_id", "credit_account", "denomination", "issued_at", "expires_at", "payer_key_id")):
+            raise IntegrityError("Signed payload contains missing or invalid identifiers")
+        try:
+            expires = datetime.fromisoformat(p['expires_at'].replace('Z','+00:00'))
+            issued = datetime.fromisoformat(p['issued_at'].replace('Z','+00:00'))
+        except (TypeError, ValueError) as exc:
+            raise IntegrityError("Instruction timestamps must be valid ISO-8601 values") from exc
+        if expires.tzinfo is None or issued.tzinfo is None or expires <= datetime.now(timezone.utc) or expires <= issued:
+            raise StateError("Instruction expired or has invalid timestamp ordering")
         key=self._key(p['payer_key_id'],p['payer_id'],"PAYER")
-        verify_payload(key['public_key'],p,sig)
+        verify_instruction_payload(key['public_key'],p,sig)
+        debit=self.db.execute("SELECT * FROM accounts WHERE account_id=?",(p["debit_account"],)).fetchone()
+        credit=self.db.execute("SELECT * FROM accounts WHERE account_id=?",(p["credit_account"],)).fetchone()
+        if not debit or not credit:
+            raise StateError("Instruction account does not exist")
+        if debit["owner_id"] != p["payer_id"] or credit["owner_id"] != p["payee_id"]:
+            raise AuthorizationError("Signed instruction account ownership mismatch")
+        if debit["denomination"] != p["denomination"] or credit["denomination"] != p["denomination"]:
+            raise IntegrityError("Signed instruction denomination mismatch")
+        if debit["status"] != "OPEN" or credit["status"] != "OPEN":
+            raise StateError("Instruction account is not open")
         with self.db:
             existing=self.db.execute("SELECT instruction_id,payload_json,payer_signature FROM instructions WHERE idempotency_key=?",(p['idempotency_key'],)).fetchone()
             if existing:
@@ -188,9 +238,10 @@ class RailBank:
             if ins['status']!="PENDING_ACCEPTANCE": raise StateError("instruction cannot be accepted from current state")
             if datetime.fromisoformat(ins['expires_at'].replace('Z','+00:00')) <= datetime.now(timezone.utc): raise StateError("instruction expired")
             k=self._key(acceptor_key_id,ins['payee_id'],"PAYEE_ACCEPTOR")
-            acceptance={"instruction_id":instruction_id,"accepted_by":ins['payee_id'],"accepted_at":utc_now(),"payer_signature_sha256":hashlib.sha256(ins['payer_signature'].encode()).hexdigest()}
-            accept_sig=sign_payload(acceptor_private_key_b64,acceptance)
-            verify_payload(k['public_key'],acceptance,accept_sig)
+            instruction_payload=json.loads(ins["payload_json"])
+            acceptance={"version":instruction_payload["version"],"instruction_id":instruction_id,"accepted_by":ins['payee_id'],"accepted_at":utc_now(),"payer_signature_sha256":hashlib.sha256(ins['payer_signature'].encode()).hexdigest()}
+            accept_sig=sign_instruction_payload(acceptor_private_key_b64,acceptance)
+            verify_instruction_payload(k['public_key'],acceptance,accept_sig)
             debit=self.balance(ins['debit_account'],ins['denomination'])
             if debit < ins['amount_minor']: raise InsufficientFunds("Insufficient internally recorded available balance")
             self.db.execute("UPDATE instructions SET status='ACCEPTED',accepted_at=?,accepted_by_key_id=?,acceptance_signature=? WHERE instruction_id=?",(acceptance['accepted_at'],acceptor_key_id,accept_sig,instruction_id))
