@@ -465,6 +465,8 @@ class RailBank:
         verified=0
         approved=0
         for row in rows:
+            if row["signing_version"] not in {"u1r/funding-1","u1r/funding/2"}:
+                raise IntegrityError("Unsupported funding signing version")
             operator=self.db.execute("SELECT * FROM keys WHERE key_id=?",(row["operator_key_id"],)).fetchone()
             if not operator or operator["owner_id"] != row["proposer_id"] or operator["role"] != "OPERATOR":
                 raise IntegrityError("Funding operator key identity/role mismatch")
