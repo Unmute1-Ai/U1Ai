@@ -153,6 +153,7 @@ def test_dual_control_funding_posts_balanced_internal_entries(ledger):
     funding_id = propose_sample_funding(rb, operator_private)
     receipt = rb.approve_funding(funding_id, "audit", "auditor-key", auditor_private)
     assert receipt["status"] == "INTERNAL_REVIEW_APPROVED_POSTED"
+    assert rb.db.execute("SELECT signing_version FROM funding_evidence WHERE funding_id=?", (funding_id,)).fetchone()["signing_version"] == "u1r/funding/2"
     assert receipt["internal_posted"] is True
     assert receipt["external_cash_verified"] is False
     assert rb.balance("reserve-asset", "USD") == 10000
