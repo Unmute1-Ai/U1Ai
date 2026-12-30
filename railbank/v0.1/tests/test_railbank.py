@@ -152,12 +152,26 @@ def test_dual_control_funding_posts_balanced_internal_entries(ledger):
     operator_private, auditor_private = funding_setup(rb)
     funding_id = propose_sample_funding(rb, operator_private)
     receipt = rb.approve_funding(funding_id, "audit", "auditor-key", auditor_private)
-    assert receipt["status"] == "VERIFIED_POSTED"
+    assert receipt["status"] == "INTERNAL_REVIEW_APPROVED_POSTED"
     assert receipt["internal_posted"] is True
     assert receipt["external_cash_verified"] is False
     assert rb.balance("reserve-asset", "USD") == 10000
     assert rb.balance("funded-customer", "USD") == 10000
     assert rb.verify_journal()["entries"] == 2
+    assert rb.verify_funding_evidence() == {"proposals_verified": 1, "approvals_verified": 1}
+
+
+def test_funding_signature_tampering_is_detected_by_audit(ledger):
+    rb, _, _ = ledger
+    operator_private, auditor_private = funding_setup(rb)
+    funding_id = propose_sample_funding(rb, operator_private)
+    rb.approve_funding(funding_id, "audit", "auditor-key", auditor_private)
+    rb.db.execute(
+        "UPDATE funding_evidence SET auditor_signature=? WHERE funding_id=?",
+        ("AAAA", funding_id),
+    )
+    with pytest.raises(IntegrityError, match="signature invalid"):
+        rb.verify_journal()
 
 
 def test_funding_proposer_cannot_approve_own_evidence(ledger):
