@@ -223,3 +223,15 @@ def test_unknown_instruction_version_fails_closed(ledger):
     signed["payload"]["version"] = "u1r/999"
     with pytest.raises(IntegrityError):
         rb.submit_instruction(signed)
+
+
+def test_journal_verifier_rechecks_funding_operator_signature(ledger):
+    rb, _, _ = ledger
+    operator_private, _ = funding_setup(rb)
+    funding_id = propose_sample_funding(rb, operator_private)
+    rb.db.execute(
+        "UPDATE funding_evidence SET operator_signature=? WHERE funding_id=?",
+        ("A" * 88, funding_id),
+    )
+    with pytest.raises(IntegrityError):
+        rb.verify_journal()
