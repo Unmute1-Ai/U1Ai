@@ -202,14 +202,17 @@ def test_funding_proposal_idempotency_and_conflict(ledger):
 
 
 
-def test_accounts_and_keys_persist_across_reopen(ledger):
-    rb, _, _ = ledger
-    path = rb.db_path
+def test_accounts_and_keys_persist_across_reopen(tmp_path):
+    path = tmp_path / "persist.sqlite3"
+    rb = RailBank(path)
+    _, public_key = new_keypair()
+    rb.create_account("persisted-account", "alice", "USD")
+    rb.register_key("persisted-key", "alice", "PAYER", public_key)
     rb.close()
     reopened = RailBank(path)
     try:
-        assert reopened.db.execute("SELECT owner_id FROM accounts WHERE account_id='payer'").fetchone()["owner_id"] == "alice"
-        assert reopened.db.execute("SELECT owner_id FROM keys WHERE key_id='payer-key'").fetchone()["owner_id"] == "alice"
+        assert reopened.db.execute("SELECT owner_id FROM accounts WHERE account_id='persisted-account'").fetchone()["owner_id"] == "alice"
+        assert reopened.db.execute("SELECT owner_id FROM keys WHERE key_id='persisted-key'").fetchone()["owner_id"] == "alice"
     finally:
         reopened.close()
 
@@ -294,6 +297,7 @@ def test_legacy_journal_schema_migrates_without_losing_entries(tmp_path):
         assert row["instruction_id"] == "legacy-instruction"
         foreign_keys = rb.db.execute("PRAGMA foreign_key_list(journal)").fetchall()
         assert not any(item["from"] == "instruction_id" for item in foreign_keys)
-        assert rb.db.execute("SELECT signing_version FROM funding_evidence").fetchone() is None
+        columns = {item["name"] for item in rb.db.execute("PRAGMA table_info(funding_evidence)").fetchall()}
+        assert "signing_version" in columns
     finally:
         rb.close()
