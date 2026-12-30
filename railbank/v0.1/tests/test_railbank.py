@@ -227,3 +227,24 @@ def test_funding_evidence_cannot_be_deleted_or_rewritten(ledger):
         rb.db.execute("DELETE FROM funding_evidence WHERE funding_id=?", (funding_id,))
     with pytest.raises(Exception, match="immutable"):
         rb.db.execute("UPDATE funding_evidence SET evidence_sha256=? WHERE funding_id=?", ("b" * 64, funding_id))
+
+
+
+def test_journal_rejects_orphaned_source_entries(ledger):
+    rb, _, _ = ledger
+    rb._append_funding_entry("missing-funding-record", "payer", "DEBIT", 1, "USD_AGREED_VALUE")
+    with pytest.raises(IntegrityError, match="orphan source"):
+        rb.verify_journal()
+
+
+def test_journal_rejects_source_amount_drift(ledger):
+    rb, _, _ = ledger
+    operator_private, auditor_private = funding_setup(rb)
+    funding_id = propose_sample_funding(rb, operator_private)
+    rb.approve_funding(funding_id, "audit", "auditor-key", auditor_private)
+    rb.db.execute(
+        "UPDATE funding_evidence SET amount_minor=10001 WHERE funding_id=?",
+        (funding_id,),
+    )
+    with pytest.raises(IntegrityError, match="proposal evidence is immutable"):
+        rb.verify_journal()
