@@ -239,9 +239,15 @@ class RailBank:
             if datetime.fromisoformat(ins['expires_at'].replace('Z','+00:00')) <= datetime.now(timezone.utc): raise StateError("instruction expired")
             k=self._key(acceptor_key_id,ins['payee_id'],"PAYEE_ACCEPTOR")
             instruction_payload=json.loads(ins["payload_json"])
-            acceptance={"version":instruction_payload["version"],"instruction_id":instruction_id,"accepted_by":ins['payee_id'],"accepted_at":utc_now(),"payer_signature_sha256":hashlib.sha256(ins['payer_signature'].encode()).hexdigest()}
-            accept_sig=sign_instruction_payload(acceptor_private_key_b64,acceptance)
-            verify_instruction_payload(k['public_key'],acceptance,accept_sig)
+            acceptance={"instruction_id":instruction_id,"accepted_by":ins['payee_id'],"accepted_at":utc_now(),"payer_signature_sha256":hashlib.sha256(ins['payer_signature'].encode()).hexdigest()}
+            if instruction_payload["version"] == "u1r/1":
+                # Preserve the historical u1r/1 acceptance payload byte-for-byte.
+                accept_sig=sign_payload(acceptor_private_key_b64,acceptance)
+                verify_payload(k['public_key'],acceptance,accept_sig)
+            else:
+                acceptance={"version":"u1r/2",**acceptance}
+                accept_sig=sign_instruction_payload(acceptor_private_key_b64,acceptance)
+                verify_instruction_payload(k['public_key'],acceptance,accept_sig)
             debit=self.balance(ins['debit_account'],ins['denomination'])
             if debit < ins['amount_minor']: raise InsufficientFunds("Insufficient internally recorded available balance")
             self.db.execute("UPDATE instructions SET status='ACCEPTED',accepted_at=?,accepted_by_key_id=?,acceptance_signature=? WHERE instruction_id=?",(acceptance['accepted_at'],acceptor_key_id,accept_sig,instruction_id))
