@@ -262,12 +262,34 @@ def test_funding_source_amount_cannot_be_rewritten(ledger):
 
 def test_legacy_journal_schema_migrates_without_losing_entries(tmp_path):
     path = tmp_path / "legacy.sqlite3"
+    operator_private, operator_public = new_keypair()
+    legacy_payload = {
+        "version": "u1r/funding-1",
+        "funding_id": "legacy-funding",
+        "idempotency_key": "legacy-funding-idem",
+        "proposer_id": "ops",
+        "asset_account": "legacy-asset",
+        "customer_account": "legacy-customer",
+        "amount_minor": 100,
+        "denomination": "USD",
+        "evidence_type": "BANK_STATEMENT",
+        "external_reference": "legacy-reference",
+        "evidence_sha256": "b" * 64,
+        "proposed_at": "2026-01-01T00:00:00Z",
+        "operator_key_id": "legacy-operator-key",
+    }
+    legacy_signature = sign_payload(operator_private, legacy_payload)
     conn = sqlite3.connect(path)
     conn.executescript("""
         CREATE TABLE accounts(
             account_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL,
             denomination TEXT NOT NULL, account_kind TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'OPEN', created_at TEXT NOT NULL
+        );
+        CREATE TABLE keys(
+            key_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, role TEXT NOT NULL,
+            public_key TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'ACTIVE',
+            created_at TEXT NOT NULL
         );
         CREATE TABLE instructions(instruction_id TEXT PRIMARY KEY);
         CREATE TABLE journal(
@@ -284,12 +306,44 @@ def test_legacy_journal_schema_migrates_without_losing_entries(tmp_path):
             FOREIGN KEY(instruction_id) REFERENCES instructions(instruction_id),
             FOREIGN KEY(account_id) REFERENCES accounts(account_id)
         );
+        CREATE TABLE funding_evidence(
+            funding_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
+            proposer_id TEXT NOT NULL, approver_id TEXT, asset_account TEXT NOT NULL,
+            customer_account TEXT NOT NULL, amount_minor INTEGER NOT NULL,
+            denomination TEXT NOT NULL, evidence_type TEXT NOT NULL,
+            external_reference TEXT NOT NULL, evidence_sha256 TEXT NOT NULL,
+            proposed_at TEXT NOT NULL, status TEXT NOT NULL,
+            operator_key_id TEXT NOT NULL, operator_signature TEXT NOT NULL,
+            approved_at TEXT, auditor_key_id TEXT, auditor_signature TEXT,
+            FOREIGN KEY(asset_account) REFERENCES accounts(account_id),
+            FOREIGN KEY(customer_account) REFERENCES accounts(account_id),
+            FOREIGN KEY(operator_key_id) REFERENCES keys(key_id),
+            FOREIGN KEY(auditor_key_id) REFERENCES keys(key_id)
+        );
         INSERT INTO accounts VALUES('legacy-account','legacy-owner','USD','CUSTOMER','OPEN','2026-01-01T00:00:00Z');
+        INSERT INTO accounts VALUES('legacy-asset','treasury','USD','ASSET','OPEN','2026-01-01T00:00:00Z');
+        INSERT INTO accounts VALUES('legacy-customer','alice','USD','CUSTOMER','OPEN','2026-01-01T00:00:00Z');
         INSERT INTO instructions VALUES('legacy-instruction');
     """)
     conn.execute(
+        "INSERT INTO keys VALUES(?,?,?,?,?,?)",
+        ("legacy-operator-key", "ops", "OPERATOR", operator_public, "ACTIVE", "2026-01-01T00:00:00Z"),
+    )
+    conn.execute(
         "INSERT INTO journal VALUES(1,?,?,?,?,?,?,?,?,?)",
         ("legacy-entry","legacy-instruction","legacy-account","DEBIT",100,"USD","0" * 64,"a" * 64,"2026-01-01T00:00:00Z"),
+    )
+    conn.execute(
+        """INSERT INTO funding_evidence(
+            funding_id,idempotency_key,proposer_id,approver_id,asset_account,
+            customer_account,amount_minor,denomination,evidence_type,external_reference,
+            evidence_sha256,proposed_at,status,operator_key_id,operator_signature,
+            approved_at,auditor_key_id,auditor_signature
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        ("legacy-funding","legacy-funding-idem","ops",None,"legacy-asset",
+         "legacy-customer",100,"USD","BANK_STATEMENT","legacy-reference","b"*64,
+         "2026-01-01T00:00:00Z","PENDING_REVIEW","legacy-operator-key",
+         legacy_signature,None,None,None),
     )
     conn.commit()
     conn.close()
@@ -303,5 +357,8 @@ def test_legacy_journal_schema_migrates_without_losing_entries(tmp_path):
         assert not any(item["from"] == "instruction_id" for item in foreign_keys)
         columns = {item["name"] for item in rb.db.execute("PRAGMA table_info(funding_evidence)").fetchall()}
         assert "signing_version" in columns
+        migrated = rb.db.execute("SELECT signing_version FROM funding_evidence WHERE funding_id='legacy-funding'").fetchone()
+        assert migrated["signing_version"] == "u1r/funding-1"
+        assert rb.verify_funding_evidence() == {"proposals_verified": 1, "approvals_verified": 0}
     finally:
         rb.close()
