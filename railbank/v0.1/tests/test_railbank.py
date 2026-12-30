@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import sqlite3
 
 import pytest
 
@@ -249,3 +250,47 @@ def test_funding_source_amount_cannot_be_rewritten(ledger):
             (funding_id,),
         )
     assert rb.verify_journal()["valid"] is True
+
+
+
+def test_legacy_journal_schema_migrates_without_losing_entries(tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE accounts(
+            account_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL,
+            denomination TEXT NOT NULL, account_kind TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'OPEN', created_at TEXT NOT NULL
+        );
+        CREATE TABLE instructions(instruction_id TEXT PRIMARY KEY);
+        CREATE TABLE journal(
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+            entry_id TEXT NOT NULL UNIQUE,
+            instruction_id TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            amount_minor INTEGER NOT NULL,
+            denomination TEXT NOT NULL,
+            previous_hash TEXT NOT NULL,
+            entry_hash TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(instruction_id) REFERENCES instructions(instruction_id),
+            FOREIGN KEY(account_id) REFERENCES accounts(account_id)
+        );
+        INSERT INTO accounts VALUES('legacy-account','legacy-owner','USD','CUSTOMER','OPEN','2026-01-01T00:00:00Z');
+        INSERT INTO instructions VALUES('legacy-instruction');
+        INSERT INTO journal VALUES(1,'legacy-entry','legacy-instruction','legacy-account','DEBIT',100,'USD',?,?,'2026-01-01T00:00:00Z');
+    """, ("0" * 64, "a" * 64))
+    conn.commit()
+    conn.close()
+
+    rb = RailBank(path)
+    try:
+        row = rb.db.execute("SELECT * FROM journal WHERE entry_id='legacy-entry'").fetchone()
+        assert row is not None
+        assert row["instruction_id"] == "legacy-instruction"
+        foreign_keys = rb.db.execute("PRAGMA foreign_key_list(journal)").fetchall()
+        assert not any(item["from"] == "instruction_id" for item in foreign_keys)
+        assert rb.db.execute("SELECT signing_version FROM funding_evidence").fetchone() is None
+    finally:
+        rb.close()
