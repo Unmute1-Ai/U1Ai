@@ -123,6 +123,15 @@ class RailBank:
         funding_columns={row["name"] for row in self.db.execute("PRAGMA table_info(funding_evidence)").fetchall()}
         if "signing_version" not in funding_columns:
             self.db.execute("ALTER TABLE funding_evidence ADD COLUMN signing_version TEXT NOT NULL DEFAULT 'u1r/funding-1'")
+        # Recreate after ALTER so legacy databases protect the newly added version field too.
+        self.db.executescript("""
+          DROP TRIGGER IF EXISTS funding_proposal_immutable;
+          CREATE TRIGGER funding_proposal_immutable BEFORE UPDATE OF
+            funding_id,idempotency_key,proposer_id,asset_account,customer_account,amount_minor,
+            denomination,evidence_type,external_reference,evidence_sha256,proposed_at,
+            operator_key_id,operator_signature,signing_version ON funding_evidence
+            BEGIN SELECT RAISE(ABORT,'funding proposal evidence is immutable'); END;
+        """)
         # Journal source IDs now cover both payment instructions and funding records.
         # Migrate older SQLite files without discarding existing journal rows.
         journal_fks=self.db.execute("PRAGMA foreign_key_list(journal)").fetchall()
