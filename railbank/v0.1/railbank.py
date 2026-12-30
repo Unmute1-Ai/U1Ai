@@ -285,6 +285,42 @@ class RailBank:
             totals=self.db.execute("SELECT direction,SUM(amount_minor) n FROM journal WHERE instruction_id=? AND denomination=? GROUP BY direction",(x['instruction_id'],x['denomination'])).fetchall()
             sums={r['direction']:r['n'] for r in totals}
             if sums.get('DEBIT',0)!=sums.get('CREDIT',0): raise IntegrityError("unbalanced journal transaction")
+        # Re-verify funding proposal and approval signatures from their persisted source fields.
+        funding_rows=self.db.execute("SELECT * FROM funding_evidence ORDER BY proposed_at,funding_id").fetchall()
+        for item in funding_rows:
+            operator=self.db.execute("SELECT * FROM keys WHERE key_id=?",(item["operator_key_id"],)).fetchone()
+            if not operator or operator["owner_id"] != item["proposer_id"] or operator["role"] != "OPERATOR":
+                raise IntegrityError("funding operator key ownership/role record is invalid")
+            proposal={"version":"u1r/funding-1","funding_id":item["funding_id"],
+              "idempotency_key":item["idempotency_key"],"proposer_id":item["proposer_id"],
+              "asset_account":item["asset_account"],"customer_account":item["customer_account"],
+              "amount_minor":item["amount_minor"],"denomination":item["denomination"],
+              "evidence_type":item["evidence_type"],"external_reference":item["external_reference"],
+              "evidence_sha256":item["evidence_sha256"],"proposed_at":item["proposed_at"],
+              "operator_key_id":item["operator_key_id"]}
+            verify_payload(operator["public_key"],proposal,item["operator_signature"])
+            funding_entries=self.db.execute("SELECT * FROM journal WHERE instruction_id=?",(item["funding_id"],)).fetchall()
+            if item["status"] == "PENDING_REVIEW":
+                if funding_entries:
+                    raise IntegrityError("pending funding proposal has journal entries")
+                continue
+            if item["status"] != "INTERNAL_REVIEW_APPROVED_POSTED":
+                raise IntegrityError("unknown funding evidence state")
+            auditor=self.db.execute("SELECT * FROM keys WHERE key_id=?",(item["auditor_key_id"],)).fetchone()
+            if (not auditor or auditor["owner_id"] != item["approver_id"] or auditor["role"] != "AUDITOR"
+                or item["approver_id"] == item["proposer_id"]):
+                raise IntegrityError("funding auditor key ownership/role record is invalid")
+            approval={"funding_id":item["funding_id"],"auditor_id":item["approver_id"],
+              "approved_at":item["approved_at"],"evidence_sha256":item["evidence_sha256"],
+              "operator_signature_sha256":hashlib.sha256(item["operator_signature"].encode()).hexdigest()}
+            verify_payload(auditor["public_key"],approval,item["auditor_signature"])
+            if len(funding_entries) != 2:
+                raise IntegrityError("approved funding must have exactly two journal entries")
+            expected={(item["asset_account"],"DEBIT"),(item["customer_account"],"CREDIT")}
+            actual={(entry["account_id"],entry["direction"]) for entry in funding_entries}
+            if actual != expected or any(entry["amount_minor"] != item["amount_minor"] or entry["denomination"] != item["denomination"] for entry in funding_entries):
+                raise IntegrityError("funding journal entries do not match approved evidence")
+
         return {"valid":True,"entries":len(rows),"head":previous}
 
 
@@ -352,7 +388,7 @@ class RailBank:
         with self.db:
             item=self.db.execute("SELECT * FROM funding_evidence WHERE funding_id=?",(funding_id,)).fetchone()
             if not item: raise ValueError("funding proposal not found")
-            if item["status"] == "VERIFIED_POSTED":
+            if item["status"] == "INTERNAL_REVIEW_APPROVED_POSTED":
                 return self.funding_receipt(funding_id)
             if item["status"] != "PENDING_REVIEW": raise StateError("funding proposal is not pending review")
             if auditor_id == item["proposer_id"]:
@@ -362,7 +398,7 @@ class RailBank:
               "evidence_sha256":item["evidence_sha256"],"operator_signature_sha256":hashlib.sha256(item["operator_signature"].encode()).hexdigest()}
             signature=sign_payload(auditor_private_key_b64,approval)
             verify_payload(key["public_key"],approval,signature)
-            self.db.execute("UPDATE funding_evidence SET approver_id=?,approved_at=?,auditor_key_id=?,auditor_signature=?,status='VERIFIED_POSTED' WHERE funding_id=?",
+            self.db.execute("UPDATE funding_evidence SET approver_id=?,approved_at=?,auditor_key_id=?,auditor_signature=?,status='INTERNAL_REVIEW_APPROVED_POSTED' WHERE funding_id=?",
               (auditor_id,approval["approved_at"],auditor_key_id,signature,funding_id))
             self._append_funding_entry(funding_id,item["asset_account"],"DEBIT",item["amount_minor"],item["denomination"])
             self._append_funding_entry(funding_id,item["customer_account"],"CREDIT",item["amount_minor"],item["denomination"])
@@ -387,7 +423,7 @@ class RailBank:
           "customer_account":row["customer_account"],"evidence_type":row["evidence_type"],
           "external_reference":row["external_reference"],"evidence_sha256":row["evidence_sha256"],
           "proposer_id":row["proposer_id"],"approver_id":row["approver_id"],
-          "internal_posted":row["status"]=="VERIFIED_POSTED",
+          "internal_posted":row["status"]=="INTERNAL_REVIEW_APPROVED_POSTED",
           "external_cash_verified":False,
           "note":"Dual approval records an internal evidence-review decision; it does not independently authenticate the underlying provider record or prove cash availability."}
 
