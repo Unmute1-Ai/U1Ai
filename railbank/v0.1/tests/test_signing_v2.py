@@ -72,7 +72,7 @@ def test_funding_v2_uses_its_own_domain_and_round_trips():
     payload = {"version": "u1r/funding/2", "amount_minor": 10000, "evidence_sha256": "a" * 64}
     signature = sign_funding_payload_v2(private, payload)
     verify_funding_payload_v2(public, payload, signature)
-    assert DOMAIN_FUNDING_V2.endswith(b"\\x00")
+    assert DOMAIN_FUNDING_V2.endswith(b"\x00")
     assert DOMAIN_FUNDING_V2 != DOMAIN_V2
 
 
