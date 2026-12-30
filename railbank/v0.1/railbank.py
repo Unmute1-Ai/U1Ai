@@ -4,7 +4,7 @@ connect to banks, transmit money, custody funds, or prove an obligation exists.
 """
 from __future__ import annotations
 import base64, hashlib, json, sqlite3, uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from cryptography.exceptions import InvalidSignature
@@ -108,6 +108,15 @@ class RailBank:
           FOREIGN KEY(auditor_key_id) REFERENCES keys(key_id));
         CREATE TRIGGER IF NOT EXISTS journal_no_update BEFORE UPDATE ON journal BEGIN SELECT RAISE(ABORT,'journal is append-only'); END;
         CREATE TRIGGER IF NOT EXISTS journal_no_delete BEFORE DELETE ON journal BEGIN SELECT RAISE(ABORT,'journal is append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS funding_no_delete BEFORE DELETE ON funding_evidence BEGIN SELECT RAISE(ABORT,'funding evidence is append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS funding_proposal_immutable BEFORE UPDATE OF
+          funding_id,idempotency_key,proposer_id,asset_account,customer_account,amount_minor,
+          denomination,evidence_type,external_reference,evidence_sha256,proposed_at,
+          operator_key_id,operator_signature ON funding_evidence
+          BEGIN SELECT RAISE(ABORT,'funding proposal evidence is immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS funding_approval_once BEFORE UPDATE ON funding_evidence
+          WHEN OLD.status IN ('VERIFIED_POSTED','INTERNAL_REVIEW_APPROVED_POSTED')
+          BEGIN SELECT RAISE(ABORT,'funding approval is immutable'); END;
         PRAGMA user_version=2;
         """)
         # Journal source IDs now cover both payment instructions and funding records.
@@ -135,16 +144,26 @@ class RailBank:
 
     def create_account(self, account_id: str, owner_id: str, denomination: str, account_kind: str="CUSTOMER"):
         if not all([account_id, owner_id, denomination]): raise ValueError("account fields required")
-        self.db.execute("INSERT INTO accounts VALUES(?,?,?,?,?,?)", (account_id, owner_id, denomination, account_kind, "OPEN", utc_now()))
+        if account_kind not in {"ASSET", "CUSTOMER"}:
+            raise ValueError("v0.2 supports only ASSET and CUSTOMER account kinds")
+        with self.db:
+            self.db.execute("INSERT INTO accounts VALUES(?,?,?,?,?,?)", (account_id, owner_id, denomination, account_kind, "OPEN", utc_now()))
 
     def register_key(self, key_id: str, owner_id: str, role: str, public_key_b64: str):
+        if not all([key_id, owner_id, public_key_b64]): raise ValueError("key fields required")
         if role not in {"PAYER", "PAYEE_ACCEPTOR", "OPERATOR", "AUDITOR"}: raise ValueError("unsupported key role")
-        Ed25519PublicKey.from_public_bytes(base64.b64decode(public_key_b64))
-        self.db.execute("INSERT INTO keys VALUES(?,?,?,?,?,?)", (key_id, owner_id, role, public_key_b64, "ACTIVE", utc_now()))
+        try:
+            raw=base64.b64decode(public_key_b64, validate=True)
+            Ed25519PublicKey.from_public_bytes(raw)
+        except (ValueError, TypeError) as exc:
+            raise ValueError("invalid Ed25519 public key encoding") from exc
+        with self.db:
+            self.db.execute("INSERT INTO keys VALUES(?,?,?,?,?,?)", (key_id, owner_id, role, public_key_b64, "ACTIVE", utc_now()))
 
     def revoke_key(self, key_id: str):
-        cur=self.db.execute("UPDATE keys SET status='REVOKED' WHERE key_id=? AND status='ACTIVE'",(key_id,))
-        if cur.rowcount != 1: raise AuthorizationError("Key not active or unknown")
+        with self.db:
+            cur=self.db.execute("UPDATE keys SET status='REVOKED' WHERE key_id=? AND status='ACTIVE'",(key_id,))
+            if cur.rowcount != 1: raise AuthorizationError("Key not active or unknown")
 
     def _key(self, key_id: str, owner_id: str, role: str):
         row=self.db.execute("SELECT * FROM keys WHERE key_id=?",(key_id,)).fetchone()
@@ -156,7 +175,7 @@ class RailBank:
                          debit_account: str, payee_id: str, credit_account: str,
                          amount_minor: int, denomination: str, nonce: int,
                          expires_at: str, payer_key_id: str, payer_private_key_b64: str,
-                         version: str = "u1r/1") -> dict[str, Any]:
+                         version: str = "u1r/2") -> dict[str, Any]:
         if version not in {"u1r/1", "u1r/2"}: raise ValueError("unsupported instruction signing version")
         if not isinstance(amount_minor, int) or isinstance(amount_minor, bool) or amount_minor <= 0:
             raise ValueError("amount_minor must be a positive integer")
@@ -168,6 +187,14 @@ class RailBank:
         if debit['owner_id'] != payer_id or credit['owner_id'] != payee_id: raise AuthorizationError("Account owner does not match payer/payee")
         if debit['denomination'] != denomination or credit['denomination'] != denomination: raise ValueError("denomination mismatch; no implicit conversion")
         if debit['status']!='OPEN' or credit['status']!='OPEN': raise StateError("account is not open")
+        if debit["account_kind"] != "CUSTOMER" or credit["account_kind"] != "CUSTOMER":
+            raise StateError("v0.2 payment instructions require CUSTOMER accounts on both sides")
+        try:
+            expiry=datetime.fromisoformat(expires_at.replace("Z","+00:00"))
+        except (AttributeError, ValueError) as exc:
+            raise ValueError("expires_at must be an ISO-8601 timestamp") from exc
+        if expiry.tzinfo is None or expiry <= datetime.now(timezone.utc):
+            raise ValueError("expires_at must be future and timezone-aware")
         key=self._key(payer_key_id,payer_id,"PAYER")
         payload={"version":version,"instruction_id":"urn:uuid:"+str(uuid.uuid4()),
           "idempotency_key":idempotency_key,"obligor_id":obligor_id,"payer_id":payer_id,
@@ -193,6 +220,16 @@ class RailBank:
             raise IntegrityError("Invalid expires_at timestamp") from exc
         if expiry.tzinfo is None:
             raise IntegrityError("expires_at must include a timezone")
+        try:
+            issued=datetime.fromisoformat(p["issued_at"].replace("Z","+00:00"))
+        except (AttributeError, ValueError) as exc:
+            raise IntegrityError("Invalid issued_at timestamp") from exc
+        if issued.tzinfo is None:
+            raise IntegrityError("issued_at must include a timezone")
+        if issued > datetime.now(timezone.utc) + timedelta(minutes=5):
+            raise IntegrityError("issued_at is too far in the future")
+        if expiry <= issued:
+            raise IntegrityError("expires_at must be later than issued_at")
         if expiry <= datetime.now(timezone.utc): raise StateError("Instruction expired")
         key=self._key(p['payer_key_id'],p['payer_id'],"PAYER")
         verify_payload(key['public_key'],p,sig)
@@ -206,6 +243,8 @@ class RailBank:
             raise IntegrityError("Instruction denomination does not match both accounts")
         if debit["status"] != "OPEN" or credit["status"] != "OPEN":
             raise StateError("Instruction account is not open")
+        if debit["account_kind"] != "CUSTOMER" or credit["account_kind"] != "CUSTOMER":
+            raise StateError("v0.2 payment instructions require CUSTOMER accounts on both sides")
         with self.db:
             existing=self.db.execute("SELECT instruction_id,payload_json,payer_signature FROM instructions WHERE idempotency_key=?",(p['idempotency_key'],)).fetchone()
             if existing:
