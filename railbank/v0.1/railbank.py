@@ -331,6 +331,14 @@ class RailBank:
         for source_id,(kind,source) in sources.items():
             entries=[r for r in rows if r["instruction_id"]==source_id]
             if kind=="instruction":
+                debit=self.db.execute("SELECT * FROM accounts WHERE account_id=?",(source["debit_account"],)).fetchone()
+                credit=self.db.execute("SELECT * FROM accounts WHERE account_id=?",(source["credit_account"],)).fetchone()
+                if (not debit or not credit or debit["owner_id"] != source["payer_id"]
+                    or credit["owner_id"] != source["payee_id"]
+                    or debit["denomination"] != source["denomination"]
+                    or credit["denomination"] != source["denomination"]
+                    or debit["account_kind"] != "CUSTOMER" or credit["account_kind"] != "CUSTOMER"):
+                    raise IntegrityError("Instruction account metadata no longer matches signed instruction")
                 posted=source["status"]=="SETTLED_INTERNAL"
                 expected=[
                     (source["debit_account"],"DEBIT",source["amount_minor"],source["denomination"]),
@@ -480,6 +488,8 @@ class RailBank:
             self._verify_funding(operator["public_key"],proposal,row["operator_signature"])
             verified += 1
             if row["status"] in {"VERIFIED_POSTED","INTERNAL_REVIEW_APPROVED_POSTED"}:
+                if not all([row["approver_id"],row["approved_at"],row["auditor_key_id"],row["auditor_signature"]]):
+                    raise IntegrityError("Approved funding record is missing auditor evidence")
                 auditor=self.db.execute("SELECT * FROM keys WHERE key_id=?",(row["auditor_key_id"],)).fetchone()
                 if (not auditor or auditor["owner_id"] != row["approver_id"]
                     or auditor["role"] != "AUDITOR" or row["approver_id"] == row["proposer_id"]):
@@ -491,8 +501,18 @@ class RailBank:
                     approval["version"]="u1r/funding/2"
                 self._verify_funding(auditor["public_key"],approval,row["auditor_signature"])
                 approved += 1
-            elif row["status"] != "PENDING_REVIEW":
+            elif row["status"] == "PENDING_REVIEW":
+                if any([row["approver_id"],row["approved_at"],row["auditor_key_id"],row["auditor_signature"]]):
+                    raise IntegrityError("Pending funding record contains approval metadata")
+            else:
                 raise IntegrityError("Unknown funding evidence status")
+            asset=self.db.execute("SELECT * FROM accounts WHERE account_id=?",(row["asset_account"],)).fetchone()
+            customer=self.db.execute("SELECT * FROM accounts WHERE account_id=?",(row["customer_account"],)).fetchone()
+            if (not asset or not customer or asset["account_kind"] != "ASSET"
+                or customer["account_kind"] != "CUSTOMER"
+                or asset["denomination"] != row["denomination"]
+                or customer["denomination"] != row["denomination"]):
+                raise IntegrityError("Funding account metadata no longer matches signed proposal")
         return {"proposals_verified":verified,"approvals_verified":approved}
 
     def _append_funding_entry(self, funding_id: str, account_id: str, direction: str,
