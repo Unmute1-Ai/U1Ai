@@ -67,3 +67,36 @@ def verify_payload_v2(
         public_key.verify(signature, DOMAIN_V2 + canonical_bytes_v2(payload))
     except (InvalidSignature, ValueError, TypeError) as exc:
         raise SigningV2Error("u1r/2 signature invalid") from exc
+
+
+
+DOMAIN_FUNDING_V2 = b"U1-RAILBANK-FUNDING-v2\x00"
+
+
+def sign_funding_payload_v2(private_key_b64: str, payload: dict[str, Any]) -> str:
+    if not isinstance(payload, dict) or payload.get("version") != "u1r/funding/2":
+        raise SigningV2Error("funding v2 signer accepts only version u1r/funding/2 payloads")
+    try:
+        private_key = Ed25519PrivateKey.from_private_bytes(
+            base64.b64decode(private_key_b64, validate=True)
+        )
+    except (ValueError, TypeError) as exc:
+        raise SigningV2Error("invalid Ed25519 private key encoding") from exc
+    return base64.b64encode(
+        private_key.sign(DOMAIN_FUNDING_V2 + canonical_bytes_v2(payload))
+    ).decode("ascii")
+
+
+def verify_funding_payload_v2(
+    public_key_b64: str, payload: dict[str, Any], signature_b64: str
+) -> None:
+    if not isinstance(payload, dict) or payload.get("version") != "u1r/funding/2":
+        raise SigningV2Error("funding v2 verifier accepts only version u1r/funding/2 payloads")
+    try:
+        public_key = Ed25519PublicKey.from_public_bytes(
+            base64.b64decode(public_key_b64, validate=True)
+        )
+        signature = base64.b64decode(signature_b64, validate=True)
+        public_key.verify(signature, DOMAIN_FUNDING_V2 + canonical_bytes_v2(payload))
+    except (InvalidSignature, ValueError, TypeError) as exc:
+        raise SigningV2Error("funding v2 signature invalid") from exc
