@@ -5,7 +5,7 @@
 U1 RailBank is being built as a real-value financial system. This first code slice establishes signed payment instructions, owner/role-bound keys, denomination isolation, replay protection, an append-only hash-chained double-entry journal, and explicit separation between internal posting and external settlement.
 
 ## What this release does
-- Ed25519-signed instructions using canonical JSON and a domain-separated signing context.
+- Ed25519-signed instructions using canonical JSON and version-specific domain separation. New instruction issuance can explicitly select `u1r/2`; historical `u1r/1` remains supported without rewriting signatures.
 - Distinguishes contractual obligor, payer, debit account, payee, and credit account.
 - Enforces account ownership and exact denomination matching. No implicit FX or conversion.
 - Requires a separate payee acceptance signature before internal posting.
@@ -15,7 +15,7 @@ U1 RailBank is being built as a real-value financial system. This first code sli
 - Explicitly reports `external_settlement_status=NOT_INITIATED` and `external_receipt_verified=false`.
 
 ## What it does not do
-No bank connectivity, custody, ACH, RTP, FedNow, card processing, deposits, withdrawals, lending, money transmission, regulatory approval, or external money movement. Internal balances are not proof of cash, reserve assets, enforceable claims, or third-party receipt. Funding evidence hashes and external references are recorded as submitted; the software does not fetch bank statements, authenticate provider APIs, validate signatures issued by a bank, or independently prove that cash exists. `VERIFIED_POSTED` means a distinct configured AUDITOR key approved the submitted evidence and the internal ledger entries were posted. It must never be presented as independently verified bank cash. Do not connect this to live funds until the legal entity, regulated operating model, sponsor bank/payment partners, safeguarding, compliance, security, reconciliation, and independent audit controls are established.
+No bank connectivity, custody, ACH, RTP, FedNow, card processing, deposits, withdrawals, lending, money transmission, regulatory approval, or external money movement. Internal balances are not proof of cash, reserve assets, enforceable claims, or third-party receipt. Funding evidence hashes and external references are recorded as submitted; the software does not fetch bank statements, authenticate provider APIs, validate signatures issued by a bank, or independently prove that cash exists. `VERIFIED_POSTED` is the legacy v0.1 status label: it means a distinct configured AUDITOR key approved the submitted evidence and internal ledger entries were posted. It is not independent bank verification. The v0.2 hardening change renames this state to `INTERNAL_REVIEW_APPROVED_POSTED` to make that boundary explicit. Do not connect this to live funds until the legal entity, regulated operating model, sponsor bank/payment partners, safeguarding, compliance, security, reconciliation, and independent audit controls are established.
 
 ## Run on Windows
 1. Install Python 3.11 or newer.
@@ -25,7 +25,7 @@ No bank connectivity, custody, ACH, RTP, FedNow, card processing, deposits, with
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 py -m pip install -r requirements.txt
-py -m unittest -v
+py -m pytest -q
 ```
 
 ## Critical integration rule
@@ -34,4 +34,4 @@ Existing U1-REC-001 / Standing Mark records must be imported as evidence-bearing
 ## State model
 `PENDING_ACCEPTANCE -> ACCEPTED -> SETTLED_INTERNAL`
 
-Funding workflow: `PENDING_REVIEW -> VERIFIED_POSTED`. The operator and auditor must be different identities and use separate role-bound keys. Approval creates a balanced debit to an `ASSET` account and credit to a `CUSTOMER` account. The evidence hash is a fingerprint, not proof of authenticity.\n\nExternal settlement is a separate workflow and cannot be inferred from `SETTLED_INTERNAL` or `VERIFIED_POSTED`. A future external adapter must require independent provider/bank confirmation and a verifiable settlement reference before recording external receipt.
+Funding workflow in v0.1: `PENDING_REVIEW -> VERIFIED_POSTED` (legacy label; v0.2 hardening changes it to `INTERNAL_REVIEW_APPROVED_POSTED`). The operator and auditor must be different identities and use separate role-bound keys. Approval creates a balanced debit to an `ASSET` account and credit to a `CUSTOMER` account. The evidence hash is a fingerprint, not proof of authenticity.\n\nExternal settlement is a separate workflow and cannot be inferred from `SETTLED_INTERNAL` or `VERIFIED_POSTED`. A future external adapter must require independent provider/bank confirmation and a verifiable settlement reference before recording external receipt.
