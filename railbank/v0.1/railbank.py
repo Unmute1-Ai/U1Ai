@@ -10,7 +10,7 @@ from typing import Any
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives import serialization
-from signing_v2 import canonical_bytes_v2, sign_payload_v2, verify_payload_v2, SigningV2Error
+from signing_v2 import canonical_bytes_v2, sign_payload_v2, verify_payload_v2, sign_funding_payload_v2, verify_funding_payload_v2, SigningV2Error
 
 SCHEMA_VERSION = 2
 DOMAIN = b"U1-RAILBANK-INSTRUCTION-v1\\x00"
@@ -102,6 +102,7 @@ class RailBank:
           evidence_sha256 TEXT NOT NULL, proposed_at TEXT NOT NULL, status TEXT NOT NULL,
           operator_key_id TEXT NOT NULL, operator_signature TEXT NOT NULL,
           approved_at TEXT, auditor_key_id TEXT, auditor_signature TEXT,
+          signing_version TEXT NOT NULL DEFAULT 'u1r/funding-1',
           FOREIGN KEY(asset_account) REFERENCES accounts(account_id),
           FOREIGN KEY(customer_account) REFERENCES accounts(account_id),
           FOREIGN KEY(operator_key_id) REFERENCES keys(key_id),
@@ -112,13 +113,16 @@ class RailBank:
         CREATE TRIGGER IF NOT EXISTS funding_proposal_immutable BEFORE UPDATE OF
           funding_id,idempotency_key,proposer_id,asset_account,customer_account,amount_minor,
           denomination,evidence_type,external_reference,evidence_sha256,proposed_at,
-          operator_key_id,operator_signature ON funding_evidence
+          operator_key_id,operator_signature,signing_version ON funding_evidence
           BEGIN SELECT RAISE(ABORT,'funding proposal evidence is immutable'); END;
         CREATE TRIGGER IF NOT EXISTS funding_approval_once BEFORE UPDATE ON funding_evidence
           WHEN OLD.status IN ('VERIFIED_POSTED','INTERNAL_REVIEW_APPROVED_POSTED')
           BEGIN SELECT RAISE(ABORT,'funding approval is immutable'); END;
         PRAGMA user_version=2;
         """)
+        funding_columns={row["name"] for row in self.db.execute("PRAGMA table_info(funding_evidence)").fetchall()}
+        if "signing_version" not in funding_columns:
+            self.db.execute("ALTER TABLE funding_evidence ADD COLUMN signing_version TEXT NOT NULL DEFAULT 'u1r/funding-1'")
         # Journal source IDs now cover both payment instructions and funding records.
         # Migrate older SQLite files without discarding existing journal rows.
         journal_fks=self.db.execute("PRAGMA foreign_key_list(journal)").fetchall()
@@ -347,6 +351,23 @@ class RailBank:
         return {"valid":True,"entries":len(rows),"head":previous}
 
 
+    def _sign_funding(self, private_key_b64: str, payload: dict[str, Any]) -> str:
+        if payload.get("version") == "u1r/funding/2":
+            try:
+                return sign_funding_payload_v2(private_key_b64,payload)
+            except SigningV2Error as exc:
+                raise IntegrityError(str(exc)) from exc
+        return sign_payload(private_key_b64,payload)
+
+    def _verify_funding(self, public_key_b64: str, payload: dict[str, Any], signature: str) -> None:
+        if payload.get("version") == "u1r/funding/2":
+            try:
+                verify_funding_payload_v2(public_key_b64,payload,signature)
+                return
+            except SigningV2Error as exc:
+                raise IntegrityError(str(exc)) from exc
+        verify_payload(public_key_b64,payload,signature)
+
     def propose_funding(self, *, idempotency_key: str, proposer_id: str,
                         asset_account: str, customer_account: str, amount_minor: int,
                         denomination: str, evidence_type: str, external_reference: str,
@@ -379,13 +400,13 @@ class RailBank:
             if not same: raise IntegrityError("Funding idempotency key reused with different evidence")
             return prior["funding_id"]
         funding_id="urn:uuid:"+str(uuid.uuid4())
-        payload={"version":"u1r/funding-1","funding_id":funding_id,"idempotency_key":idempotency_key,
+        payload={"version":"u1r/funding/2","funding_id":funding_id,"idempotency_key":idempotency_key,
           "proposer_id":proposer_id,"asset_account":asset_account,"customer_account":customer_account,
           "amount_minor":amount_minor,"denomination":denomination,"evidence_type":evidence_type,
           "external_reference":external_reference,"evidence_sha256":evidence_sha256,
           "proposed_at":utc_now(),"operator_key_id":operator_key_id}
-        signature=sign_payload(operator_private_key_b64,payload)
-        verify_payload(key["public_key"],payload,signature)
+        signature=self._sign_funding(operator_private_key_b64,payload)
+        self._verify_funding(key["public_key"],payload,signature)
         with self.db:
             prior=self.db.execute("SELECT * FROM funding_evidence WHERE idempotency_key=?",(idempotency_key,)).fetchone()
             if prior:
@@ -399,10 +420,10 @@ class RailBank:
             self.db.execute("""INSERT INTO funding_evidence(
               funding_id,idempotency_key,proposer_id,asset_account,customer_account,amount_minor,
               denomination,evidence_type,external_reference,evidence_sha256,proposed_at,status,
-              operator_key_id,operator_signature) VALUES(?,?,?,?,?,?,?,?,?,?,?,'PENDING_REVIEW',?,?)""",
+              operator_key_id,operator_signature,signing_version) VALUES(?,?,?,?,?,?,?,?,?,?,?,'PENDING_REVIEW',?,?,?)""",
               (funding_id,idempotency_key,proposer_id,asset_account,customer_account,amount_minor,
                denomination,evidence_type,external_reference,evidence_sha256,payload["proposed_at"],
-               operator_key_id,signature))
+               operator_key_id,signature,"u1r/funding/2"))
         return funding_id
 
     def approve_funding(self, funding_id: str, auditor_id: str, auditor_key_id: str,
@@ -419,8 +440,10 @@ class RailBank:
             key=self._key(auditor_key_id,auditor_id,"AUDITOR")
             approval={"funding_id":funding_id,"auditor_id":auditor_id,"approved_at":utc_now(),
               "evidence_sha256":item["evidence_sha256"],"operator_signature_sha256":hashlib.sha256(item["operator_signature"].encode()).hexdigest()}
-            signature=sign_payload(auditor_private_key_b64,approval)
-            verify_payload(key["public_key"],approval,signature)
+            if item["signing_version"] == "u1r/funding/2":
+                approval["version"]="u1r/funding/2"
+            signature=self._sign_funding(auditor_private_key_b64,approval)
+            self._verify_funding(key["public_key"],approval,signature)
             self.db.execute("UPDATE funding_evidence SET approver_id=?,approved_at=?,auditor_key_id=?,auditor_signature=?,status='INTERNAL_REVIEW_APPROVED_POSTED' WHERE funding_id=?",
               (auditor_id,approval["approved_at"],auditor_key_id,signature,funding_id))
             self._append_funding_entry(funding_id,item["asset_account"],"DEBIT",item["amount_minor"],item["denomination"])
@@ -436,14 +459,14 @@ class RailBank:
             operator=self.db.execute("SELECT * FROM keys WHERE key_id=?",(row["operator_key_id"],)).fetchone()
             if not operator or operator["owner_id"] != row["proposer_id"] or operator["role"] != "OPERATOR":
                 raise IntegrityError("Funding operator key identity/role mismatch")
-            proposal={"version":"u1r/funding-1","funding_id":row["funding_id"],
+            proposal={"version":row["signing_version"],"funding_id":row["funding_id"],
               "idempotency_key":row["idempotency_key"],"proposer_id":row["proposer_id"],
               "asset_account":row["asset_account"],"customer_account":row["customer_account"],
               "amount_minor":row["amount_minor"],"denomination":row["denomination"],
               "evidence_type":row["evidence_type"],"external_reference":row["external_reference"],
               "evidence_sha256":row["evidence_sha256"],"proposed_at":row["proposed_at"],
               "operator_key_id":row["operator_key_id"]}
-            verify_payload(operator["public_key"],proposal,row["operator_signature"])
+            self._verify_funding(operator["public_key"],proposal,row["operator_signature"])
             verified += 1
             if row["status"] in {"VERIFIED_POSTED","INTERNAL_REVIEW_APPROVED_POSTED"}:
                 auditor=self.db.execute("SELECT * FROM keys WHERE key_id=?",(row["auditor_key_id"],)).fetchone()
@@ -453,7 +476,9 @@ class RailBank:
                 approval={"funding_id":row["funding_id"],"auditor_id":row["approver_id"],
                   "approved_at":row["approved_at"],"evidence_sha256":row["evidence_sha256"],
                   "operator_signature_sha256":hashlib.sha256(row["operator_signature"].encode()).hexdigest()}
-                verify_payload(auditor["public_key"],approval,row["auditor_signature"])
+                if row["signing_version"] == "u1r/funding/2":
+                    approval["version"]="u1r/funding/2"
+                self._verify_funding(auditor["public_key"],approval,row["auditor_signature"])
                 approved += 1
             elif row["status"] != "PENDING_REVIEW":
                 raise IntegrityError("Unknown funding evidence status")
