@@ -187,9 +187,8 @@ def test_funding_proposal_idempotency_and_conflict(ledger):
 
 def test_u1r2_instruction_and_acceptance_complete_internal_lifecycle(ledger):
     rb, payer_private, accept_private = ledger
-    operator_private, auditor_private = new_keypair()[0], new_keypair()[0]
-    _, asset_public = new_keypair()
-    _, auditor_public = new_keypair()
+    operator_private, asset_public = new_keypair()
+    auditor_private, auditor_public = new_keypair()
     rb.create_account("reserve-v2", "treasury", "USD_AGREED_VALUE", account_kind="ASSET")
     rb.register_key("operator-v2", "ops", "OPERATOR", asset_public)
     rb.register_key("auditor-v2", "audit", "AUDITOR", auditor_public)
