@@ -237,14 +237,14 @@ def test_journal_rejects_orphaned_source_entries(ledger):
         rb.verify_journal()
 
 
-def test_journal_rejects_source_amount_drift(ledger):
+def test_funding_source_amount_cannot_be_rewritten(ledger):
     rb, _, _ = ledger
     operator_private, auditor_private = funding_setup(rb)
     funding_id = propose_sample_funding(rb, operator_private)
     rb.approve_funding(funding_id, "audit", "auditor-key", auditor_private)
-    rb.db.execute(
-        "UPDATE funding_evidence SET amount_minor=10001 WHERE funding_id=?",
-        (funding_id,),
-    )
-    with pytest.raises(IntegrityError, match="proposal evidence is immutable"):
-        rb.verify_journal()
+    with pytest.raises(Exception, match="proposal evidence is immutable"):
+        rb.db.execute(
+            "UPDATE funding_evidence SET amount_minor=10001 WHERE funding_id=?",
+            (funding_id,),
+        )
+    assert rb.verify_journal()["valid"] is True
