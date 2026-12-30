@@ -32,7 +32,6 @@ def make_instruction(rb, private_key, **overrides):
         expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
         payer_key_id="payer-key",
         payer_private_key_b64=private_key,
-        version="u1r/2",
     )
     args.update(overrides)
     return rb.make_instruction(**args)
