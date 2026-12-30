@@ -1,6 +1,6 @@
 # U1 RailBank Core
 
-**Version:** 0.1.0 · **Status:** engineering foundation, not authorized for live customer funds.
+**Version:** 0.2.0 · **Status:** engineering foundation, not authorized for live customer funds.
 
 U1 RailBank is being built as a real-value financial system. This first code slice establishes signed payment instructions, owner/role-bound keys, denomination isolation, replay protection, an append-only hash-chained double-entry journal, and explicit separation between internal posting and external settlement.
 
