@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "u1-railbank-core"
-version = "0.1.0"
+version = "0.2.0"
 description = "Signed-instruction and auditable double-entry ledger foundation for U1 RailBank"
 requires-python = ">=3.11"
 dependencies = ["cryptography>=43.0,<47"]
 
 [tool.setuptools]
-py-modules = ["railbank"]
+py-modules = ["railbank", "signing_v2"]

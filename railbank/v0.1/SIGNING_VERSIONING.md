@@ -1,17 +1,28 @@
-# RailBank signing version transition
+# RailBank Signing Versioning
 
-## Why this file exists
+## Payment instructions
 
-The existing `u1r/1` signing implementation is retained unchanged so previously issued signatures are not silently invalidated. Its historical domain-separator byte sequence is preserved as a compatibility constant.
+- New instructions default to `u1r/2`.
+- `u1r/2` uses canonical JSON with sorted keys, compact separators, UTF-8 encoding, and non-finite JSON numbers rejected.
+- Payment signatures use the domain separator `U1-RAILBANK-INSTRUCTION-v2\x00`.
+- Historical `u1r/1` instructions retain their original signing bytes and are not rewritten.
+- Callers may explicitly request `u1r/1` only for legacy compatibility.
+- Unknown versions fail closed.
 
-New `u1r/2` payloads use `U1-RAILBANK-INSTRUCTION-v2\x00`, where the final byte is an actual NUL byte. The v2 signer refuses payloads that do not declare `version: "u1r/2"`, uses deterministic canonical JSON, rejects non-finite JSON numbers, and verifies Ed25519 signatures over the version-specific domain plus canonical payload bytes.
+## Funding evidence
 
-## Migration rules
+- New funding proposals and auditor approvals use `u1r/funding/2`.
+- Funding signatures use the independent domain separator `U1-RAILBANK-FUNDING-v2\x00`.
+- Funding and payment signatures are not interchangeable.
+- The database persists `signing_version` with each funding record.
+- Existing `u1r/funding-1` records remain verifiable with their historical signing bytes; migration does not re-sign them.
+- Unknown funding signing versions fail closed.
 
-1. Never rewrite, re-sign, or relabel a historical u1r/1 instruction as u1r/2.
-2. Keep original payload bytes, signatures, key IDs, timestamps, and hashes available for audit.
-3. New issuance must explicitly opt into u1r/2 and persist the version with the signed payload.
-4. Verification must dispatch by the signed payload's declared version. Unknown versions fail closed.
-5. A version change does not establish payer identity, key ownership, legal authority, asset backing, or external settlement.
+## Compatibility and migration rules
 
-The v2 primitives are isolated in `signing_v2.py`. They are not yet wired into the existing payment-instruction API. That integration requires an explicit versioned issuance and verification path, plus migration tests, before u1r/2 can be used for live workflows.
+1. Never change the version or signing domain of an existing record.
+2. Never re-sign a historical instruction or funding record during migration.
+3. Preserve original identifiers, signatures, timestamps, and hashes.
+4. Verify the original key binding and authority separately from cryptographic signature validity.
+5. Treat signature validity as proof that a key signed bytes, not proof that the underlying obligation or external funds exist.
+6. External settlement requires a separate provider-authenticated confirmation and independent reconciliation.
