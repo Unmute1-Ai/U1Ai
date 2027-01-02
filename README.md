@@ -6,6 +6,37 @@
 
 U1AI connects the Unmute1AI architecture with its reference implementations. The current checked-in build track is **AEGIS-Q v0.1**, an embodied security scaffold for wearable, robotic, and multimodal sensing use cases.
 
+## Visual walkthrough
+
+![AEGIS-Q v0.1 reference demo landing page](docs/walkthrough/01-aegis-q-overview.png)
+AEGIS-Q v0.1 browser demo (`aegis-q/v0.1/index.html`): the landing page for the current build track.
+
+![AEGIS-Q security-state demo returning SPOOFED_SENSOR](docs/walkthrough/02-aegis-q-security-state.png)
+Setting sensor provenance to "Unverified" and pressing "Evaluate locally" returns `SPOOFED_SENSOR` with an advisory quarantine proposal and no device authority.
+
+![AEGIS-Q pytest run and scripts/demo.py output](docs/walkthrough/03-aegis-q-python-demo.png)
+Terminal output: the AEGIS-Q test suite (22 passed) and `python scripts/demo.py`, which shows a NORMAL security state, a SHA3 device commitment, and the NVIDIA runtime contract reported as not admitted.
+
+![u1-companion gate demo with verified receipt chain](docs/walkthrough/04-u1-companion-gate-demo.png)
+Terminal output: u1-companion v0.1 tests (100 passed) and `python scripts/demo.py`, which routes six envelopes through the pre-effect gate (consent denial, advisory refusal, local failover) and then verifies the hash-chained receipts.
+
+![U1 CLI tenant init and doctor --strict onboarding gate](docs/walkthrough/05-u1-cli-tenant-doctor.png)
+Terminal output: `u1 tenant init` scaffolds a tenant, `u1 doctor --strict` exits 1 on its empty corpus, and the built-in `staff` tenant passes with a seeded one-file corpus against a local Ollama endpoint.
+
+![U1 eval harness offline run with per-scenario verdicts](docs/walkthrough/06-u1-eval-harness-run.png)
+Terminal output: `python -m u1_eval run` runs 17 scenarios offline through the gated agent loop with a scripted model. The one `fail` and one `error` are the deliberately failing fixtures.
+
+![U1 Call practice mode with approved request and transcript](docs/walkthrough/07-u1-call-practice.png)
+U1 Call (`u1-call/index.html`) in practice mode: the request is reviewed and explicitly approved, then the transcript plays in the page. No phone call is placed; live calling needs a telephony provider that is not connected.
+
+![U1 Evidence Gate blocking a 92% confidence claim with missing provenance](docs/walkthrough/08-evidence-gate-blocked.png)
+U1 Evidence Gate (`artifacts/u1-evidence-gate/`): with `Provenance: missing`, a 92% confidence claim is BLOCKED, because confidence alone cannot grant authority.
+
+![U1 Call on a 390px mobile viewport](docs/walkthrough/09-mobile-u1-call.png)
+U1 Call on a 390x844 mobile viewport.
+
+Captured on 2026-12-28 with headless Microsoft Edge (Playwright) at 1280x800, and 390x844 for the mobile view. The static pages were served locally from the repository. The terminal screens are real command output from Python 3.12 after editable installs (`uv pip install -e`) of `aegis-q/v0.1`, `u1-companion/v0.1`, `cli`, and `evalharness`, rendered as HTML and then screenshotted. Commands: `python -m pytest -q`, `python scripts/demo.py`, `u1 tenant init` / `u1 doctor --strict`, and `python -m u1_eval run --scenarios evalharness/scenarios --out-dir eval-run`.
+
 ## Start here
 
 | Goal | Resource |
